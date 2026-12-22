@@ -9,6 +9,9 @@ import numpy as np
 from . import geometry
 from .models import model
 
+PERSON_RADIUS_PX = 415
+FORKLIFT_RADIUS_PX = 485
+
 PERSON_EDGES = (
     (0, 5),
     (0, 6),
@@ -130,7 +133,8 @@ class PoseEstimator:
         hits = list(hits)
         for hit in hits:
             offset = hit.pixel - center
-            if not np.isfinite(offset).all() or np.linalg.norm(offset) > 415:
+            limit = FORKLIFT_RADIUS_PX if hit.vehicle else PERSON_RADIUS_PX
+            if not np.isfinite(offset).all() or np.linalg.norm(offset) > limit:
                 continue
             if not hit.vehicle and (
                 self.person is None

@@ -27,6 +27,35 @@ class PoseTests(unittest.TestCase):
                 np.testing.assert_allclose(point[0, 0], center + offset, atol=1e-6)
                 self.assertTrue(np.isfinite(geometry.features(P[None])[0]).all())
 
+    def test_pose_radii(self):
+        # Test the radius cutoffs independently of learned confidence scores.
+        estimator = PoseEstimator.__new__(PoseEstimator)
+        estimator.scale = 1.0
+        estimator.person = True
+        estimator._humans = lambda rgb, wh: (
+            np.full((len(rgb), 17, 2), 56.0),
+            np.ones(len(rgb)),
+            [None] * len(rgb),
+        )
+        estimator._trucks = lambda rgb, P: (
+            np.full((len(rgb), 9, 2), 56.0),
+            np.ones(len(rgb)),
+            [None] * len(rgb),
+        )
+        center = np.array([509.0, 514.0])
+        f = 1024 / np.pi
+        cam = {"K": [[f, 0, center[0]], [0, f, center[1]], [0, 0, 1]], "C": [0, 0, 7.5]}
+        img = np.zeros((1024, 1024, 3), np.uint8)
+        for vehicle, limit in [(False, 415), (True, 485)]:
+            hits = [
+                SimpleNamespace(vehicle=vehicle, pixel=center + [r, 0.0])
+                for r in [limit, limit + 0.01, np.nan]
+            ]
+            poses = estimator.predict(img, cam, hits)
+            self.assertEqual(len(poses), 1)
+            self.assertIs(poses[0].hit, hits[0])
+            np.testing.assert_allclose(poses[0].xy[0], hits[0].pixel, atol=1e-6)
+
     def test_vehicle_batch(self):
         m = PoseEstimator([{"C": [0, 0, 7.5]}], people=False)
         for n in [1, 3]:

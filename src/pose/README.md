@@ -55,7 +55,7 @@ The [viewer](../viewer.py) saves an array in `run/keypoints.json`. Each entry co
 
 Visibility corresponds to points 1 through 8. The rigid fit can estimate occluded landmarks. The mint arrow runs from the rear axle to the front axle, so it keeps pointing forward in reverse. The 3D view combines these directions across cameras after floor projection, weighted by pose score. With no pose it falls back to motion.
 
-The estimator skips centers outside a 415 px radius, person centers within 60 px of a truck center, and scores below 0.28 for people or 0.18 for forklifts. Skipped poses can still have a track and a fallback dot. The replay estimates each frame independently, without temporal smoothing of the joints. Tracking IDF1 does not measure keypoint accuracy.
+The estimator accepts forklift centers up to 485 px and person centers up to 415 px from the calibrated principal point in a 1024 × 1024 frame. It skips person centers within 60 px of a truck center and scores below 0.28 for people or 0.18 for forklifts. Skipped poses can still have a track and a fallback dot. The replay estimates each frame independently, without temporal smoothing of the joints. Tracking IDF1 does not measure keypoint accuracy.
 
 ## Attribution
 
