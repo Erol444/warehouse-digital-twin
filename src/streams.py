@@ -1,0 +1,497 @@
+"""Paced WHIP publishers with one or two independently tracked workflows per source."""
+
+import asyncio
+import json
+import time
+from collections import OrderedDict, deque
+from contextlib import AsyncExitStack, asynccontextmanager
+from fractions import Fraction
+from functools import lru_cache
+
+from concurrent.futures import ThreadPoolExecutor
+import av
+import cv2 as cv
+import numpy as np
+from aiortc import RTCConfiguration, RTCPeerConnection, VideoStreamTrack
+
+from av import VideoFrame
+from websockets.asyncio.client import connect as websocket
+from websockets.exceptions import WebSocketException
+
+from cloud import connect, workflow
+
+SIDE = 640
+TILE = 448
+RATE = 30
+
+
+def specification(model, grid=1):
+    spec = workflow(model)
+    spec["steps"][0]["images"] = "$steps.stamp.crops"
+    spec["steps"].insert(
+        0,
+        dict(
+            name="stamp",
+            type="roboflow_core/absolute_static_crop@v1",
+            images="$inputs.image",
+            x_center=48,
+            y_center=48,
+            width=96,
+            height=96,
+        ),
+    )
+    if grid > 1:
+        spec["steps"][0].update(x_center=33, y_center=33, width=66, height=66)
+        spec["steps"].insert(
+            2,
+            dict(
+                name="views",
+                type="roboflow_core/image_slicer@v2",
+                image="$inputs.image",
+                slice_width=TILE,
+                slice_height=TILE,
+                overlap_ratio_width=0.0,
+                overlap_ratio_height=0.0,
+            ),
+        )
+        spec["steps"][-1]["image"] = "$steps.views.slices"
+        spec["steps"].append(
+            dict(
+                name="combine",
+                type="roboflow_core/detections_stitch@v1",
+                reference_image="$inputs.image",
+                predictions="$steps.detect.predictions",
+                overlap_filtering_strategy="none",
+                iou_threshold=0.2,
+            )
+        )
+        spec["outputs"][-1]["selector"] = "$steps.combine.predictions"
+    return spec
+
+
+ROW_TILE = 384
+
+
+def row_specification(model, row, count):
+    """Crop one row on the server, then batch only that row's cameras for detection."""
+    spec = specification(model, 3)
+    steps = spec["steps"]
+    steps.insert(
+        2,
+        dict(
+            name="row",
+            type="roboflow_core/absolute_static_crop@v1",
+            images="$inputs.image",
+            x_center=count * ROW_TILE // 2,
+            y_center=row * ROW_TILE + ROW_TILE // 2,
+            width=count * ROW_TILE,
+            height=ROW_TILE,
+        ),
+    )
+    steps[3].update(
+        image="$steps.row.crops", slice_width=ROW_TILE, slice_height=ROW_TILE
+    )
+    steps[-1].update(reference_image="$steps.row.crops")
+    return spec
+
+
+@lru_cache(maxsize=256)
+def marker(number):
+    qr = cv.QRCodeEncoder_create().encode(f"{number:08d}")
+    qr = cv.copyMakeBorder(qr, 2, 2, 2, 2, cv.BORDER_CONSTANT, value=255)
+    return cv.resize(qr, (87, 87), interpolation=cv.INTER_NEAREST)[:, :, None]
+
+
+class Recording:
+    def __init__(self, path, start):
+        self.cap = cv.VideoCapture(str(path), cv.CAP_FFMPEG, [cv.CAP_PROP_N_THREADS, 2])
+        if not self.cap.isOpened() or abs(self.cap.get(cv.CAP_PROP_FPS) - RATE) > 0.01:
+            self.close()
+            raise ValueError(f"Expected a 30 fps recording at {path}")
+        if start:
+            self.cap.set(cv.CAP_PROP_POS_FRAMES, start * RATE)
+        self.next = 0
+        self.img = None
+
+    def read(self, index):
+        if index >= self.next:
+            while self.next <= index:
+                if not self.cap.grab():
+                    raise ValueError("Recording ended early")
+                self.next += 1
+            ok, self.img = self.cap.retrieve()
+            if not ok:
+                raise ValueError("Video decode failed")
+        return self.img
+
+    def close(self):
+        self.cap.release()
+
+
+def compose(images, grid, number, *, paired=False):
+    side = ROW_TILE if paired else SIDE if grid == 1 else TILE
+    rows = 2 if paired else grid
+    canvas = np.zeros((rows * side, grid * side, 3), np.uint8)
+    for i, img in enumerate(images):
+        if img is None:
+            continue
+        y, x = divmod(i, grid)
+        cv.resize(
+            img,
+            (side, side),
+            dst=canvas[y * side : (y + 1) * side, x * side : (x + 1) * side],
+            interpolation=cv.INTER_LINEAR,
+        )
+    # Keep the media clock entirely in the first tile's unlit corner.
+    qr = marker(number)
+    if grid == 1 and not paired:
+        canvas[3:90, 3:90] = qr
+    else:
+        canvas[3:61, 3:61] = cv.resize(qr, (58, 58), interpolation=cv.INTER_NEAREST)[
+            :, :, None
+        ]
+    return canvas
+
+
+def separate(out, grid, names, row_index=None):
+    side = ROW_TILE if row_index is not None else SIDE if grid == 1 else TILE
+    rows = 2 if row_index is not None else grid
+    if (
+        out.get("image", {}).get("width", side * grid) != side * grid
+        or out.get("image", {}).get("height", side * rows) != side * rows
+    ):
+        raise RuntimeError(
+            "Video was rescaled before inference. Check the publisher resolution."
+        )
+    groups = {name: [] for name in names}
+    for p in out["predictions"]:
+        col, x = divmod(p["x"], side)
+        row, y = divmod(p["y"], side)
+        if row_index is not None and row != row_index:
+            continue
+        k = int(col if row_index is not None else row * grid + col)
+        if not (0 <= col < grid and 0 <= row < rows and k < len(names)):
+            continue
+        groups[names[k]].append(
+            dict(
+                {"class": p["class"], "confidence": p["confidence"]},
+                x=x * 1024 / side,
+                y=y * 1024 / side,
+                width=p["width"] * 1024 / side,
+                height=p["height"] * 1024 / side,
+            )
+        )
+    return groups
+
+
+class Sender(VideoStreamTrack):
+    def __init__(self, sources, seconds, *, paired=False):
+        super().__init__()
+        self.names = list(sources)
+        self.name = ",".join(self.names)
+        self.sources = sources
+        self.grid = int(np.ceil(np.sqrt(len(sources))))
+        self.row_index = None
+        self.lanes = [self]
+        if paired:
+            if not 2 <= len(sources) <= 10:
+                raise ValueError("Dual-job sources need two to ten cameras")
+            self.grid = (len(sources) + 1) // 2
+            self.lanes = []
+            for i in (0, 1):
+                part = dict(list(sources.items())[i * self.grid : (i + 1) * self.grid])
+                lane = Sender(part, seconds)
+                lane.row_index = i
+                lane.grid = self.grid
+                self.lanes.append(lane)
+        self.counts = dict.fromkeys(self.names, 0)
+        self.limit = seconds * RATE
+        self.epoch = None
+        self.first = None
+        self.next = 0
+        self.count = 0
+        self.recent = OrderedDict()
+        self.ready = asyncio.Event()
+        self.sent = self.received = self.missing = self.responses = 0
+        self.latest = None
+        self.results = deque(maxlen=10)
+        self.raw = deque(maxlen=24)
+        self.gaps = 0
+        self.last = 0
+        self.error = None
+        self.latency = []
+        self.service = []
+        self.last_image = None
+        self.encoder = None
+        self.decode = None
+
+    def prepare(self, n, live, pts):
+        if n < self.limit:
+            if self.decode:
+                values = list(
+                    self.decode.map(lambda s: s.read(n), self.sources.values())
+                )
+                self.last_image = dict(zip(self.names, values))
+            else:
+                self.last_image = {
+                    name: source.read(n) for name, source in self.sources.items()
+                }
+        images = self.last_image
+        canvas = compose(
+            images.values(), self.grid, n + 1 if live else 0, paired=len(self.lanes) > 1
+        )
+        frame = VideoFrame.from_ndarray(canvas, format="bgr24")
+        if self.encoder is None:
+            codec = av.CodecContext.create("libx264", "w")
+            codec.width, codec.height = frame.width, frame.height
+            codec.pix_fmt = "yuv420p"
+            codec.time_base = Fraction(1, 90000)
+            codec.framerate = Fraction(RATE, 1)
+            codec.bit_rate = (
+                1500000 if self.grid == 1 and len(self.lanes) == 1 else 4600000
+            )
+            codec.thread_count = 3
+            codec.options = {
+                "tune": "zerolatency",
+                "preset": "ultrafast",
+                "profile": "baseline",
+                "x264-params": "keyint=30:scenecut=0:repeat-headers=1",
+            }
+            self.encoder = codec
+        frame.pts = pts
+        frame.time_base = self.encoder.time_base
+        (packet,) = self.encoder.encode(frame)
+        return packet, images
+
+    async def recv(self):
+        try:
+            if self.epoch is None:
+                await asyncio.sleep(1 / 12)
+            if self.epoch is not None:
+                await asyncio.sleep(
+                    max(0, self.epoch + self.next / RATE - time.monotonic())
+                )
+            now = time.monotonic()
+            if self.first is None:
+                self.first = now
+            n = (
+                0
+                if self.epoch is None
+                else max(self.next, int((now - self.epoch) * RATE))
+            )
+            live = self.epoch is not None and now >= self.epoch and n < self.limit
+            frame, img = await asyncio.to_thread(
+                self.prepare, n, live, round((now - self.first) * 90000)
+            )
+            if live and img is not None:
+                for lane in self.lanes:
+                    lane.sent += 1
+                    subset = {name: img[name] for name in lane.names}
+                    lane.raw.append((n, subset))
+                    lane.recent[n + 1] = subset
+                    while len(lane.recent) > 45:
+                        lane.recent.popitem(last=False)
+            if self.epoch is not None and now >= self.epoch:
+                self.next = n + 1
+            self.count += 1
+            return frame
+        except Exception as exc:
+            self.error = type(exc).__name__
+            raise RuntimeError(f"{self.name} capture failed") from None
+
+    def accept(self, event):
+        out = event["outputs"]
+        clock = out.get("clock") or {}
+        if "predictions" not in out:
+            return
+        tags = [str(p.get("data", "")) for p in clock.get("predictions", [])]
+        if self.epoch is not None:
+            self.responses += 1
+        for key in tags:
+            if len(key) != 8 or not key.isdecimal():
+                continue
+            number = int(key)
+            if number == 0:
+                separate(out["predictions"], self.grid, self.names, self.row_index)
+                self.ready.set()
+                continue
+            if self.epoch is None or number <= self.last:
+                continue
+            image = self.recent.get(number)
+            if image is None:
+                self.missing += 1
+                continue
+            self.received += 1
+            self.last = number
+            self.latency.append(
+                (time.monotonic() - self.epoch - (number - 1) / RATE) * 1000
+            )
+            if event.get("latencyMs") is not None:
+                self.service.append(event["latencyMs"])
+            groups = separate(out["predictions"], self.grid, self.names, self.row_index)
+            self.latest = {
+                k: (number - 1, img, groups[k])
+                for k, img in image.items()
+                if img is not None
+            }
+            self.results.append((number - 1, self.latest))
+            for k in self.latest:
+                self.counts[k] += 1
+            while self.recent and next(iter(self.recent)) <= number:
+                self.recent.popitem(last=False)
+
+    def stats(self):
+        def median(samples):
+            return round(float(np.median(samples)), 1) if samples else None
+
+        return dict(
+            sent=self.sent,
+            camera_matches=self.counts,
+            matched=self.received,
+            expired=self.missing,
+            result_gaps=self.gaps,
+            p95_ms=round(float(np.percentile(self.latency, 95)), 1)
+            if self.latency
+            else None,
+            fps=round(self.received * RATE / self.limit, 2),
+            median_ms=median(self.latency),
+            cloud_ms=median(self.service),
+        )
+
+
+async def subscribe(api, job, sender):
+    last = -1
+    generation = None
+    failures = 0
+    while True:
+        grant = await asyncio.to_thread(
+            api.call, "POST", job + "/results/subscribe", {}
+        )
+        if grant.get("ended"):
+            raise RuntimeError(f"{sender.name} preview ended")
+        if not grant.get("eventsUrl"):
+            await asyncio.sleep(max(0.5, float(grant.get("retryAfterSeconds", 1))))
+            continue
+        if generation != grant.get("executionGeneration"):
+            last = -1
+            generation = grant.get("executionGeneration")
+        url = grant["eventsUrl"]
+        if last >= 0:
+            url += ("&" if "?" in url else "?") + f"after={last}"
+        try:
+            async with websocket(
+                url,
+                additional_headers={"Authorization": "Bearer " + grant["accessToken"]},
+                proxy=None,
+                open_timeout=8,
+            ) as feed:
+                async for raw in feed:
+                    msg = json.loads(raw)
+                    if msg["type"] == "gap":
+                        sender.gaps += msg["toSeq"] - msg["fromSeq"] + 1
+                    if msg["type"] == "end":
+                        raise RuntimeError(f"{sender.name} workflow ended")
+                    if msg["type"] == "result" and msg["seq"] > last:
+                        last = msg["seq"]
+                        sender.accept(msg["result"])
+                        failures = 0
+        except (OSError, TimeoutError, WebSocketException):
+            pass
+        failures += 1
+        if failures > 4:
+            raise RuntimeError(f"{sender.name} subscription disconnected")
+        await asyncio.sleep(1)
+
+
+async def renew(api, job):
+    while True:
+        await asyncio.sleep(30)
+        await asyncio.to_thread(api.call, "POST", job + "/hold-preview", {})
+
+
+@asynccontextmanager
+async def managed(ctx):
+    """A cancelled caller still owns any resource created by the HTTP thread."""
+    create = asyncio.create_task(asyncio.to_thread(ctx.__enter__))
+    try:
+        value = await asyncio.shield(create)
+        yield value
+    finally:
+        if await create is not None:
+            await asyncio.to_thread(ctx.__exit__, None, None, None)
+
+
+async def camera(api, model, sender, size, slots, barrier):
+    async with AsyncExitStack() as stack:
+        async with slots:
+            sid, url = await stack.enter_async_context(managed(api.source()))
+            pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+            stack.push_async_callback(pc.close)
+            await connect(pc, url, sender, stack)
+        await barrier.wait()
+        async with asyncio.TaskGroup() as tasks:
+            for lane in sender.lanes:
+                spec = (
+                    specification(model, sender.grid)
+                    if lane.row_index is None
+                    else row_specification(model, lane.row_index, len(lane.names))
+                )
+                job = await stack.enter_async_context(
+                    managed(api.job(sid, spec, fps=RATE, size=size))
+                )
+                tasks.create_task(renew(api, job))
+                tasks.create_task(subscribe(api, job, lane))
+            while True:
+                await asyncio.sleep(1)
+                if sender.error or pc.connectionState == "failed":
+                    raise RuntimeError(f"{sender.name} capture or transport failed")
+
+
+async def run_streams(api, model, senders, consume, size="s"):
+    decode = ThreadPoolExecutor(12)
+    for s in senders:
+        if len(s.names) > 1:
+            s.decode = decode
+    lanes = [lane for s in senders for lane in s.lanes]
+    slots = asyncio.Semaphore(4)
+    barrier = asyncio.Barrier(len(senders))
+    tasks = [
+        asyncio.create_task(camera(api, model, s, size, slots, barrier))
+        for s in senders
+    ]
+    try:
+        until = time.monotonic() + 135
+        ready = -1
+        while True:
+            for task in tasks:
+                if task.done():
+                    task.result()
+            count = sum(s.ready.is_set() for s in lanes)
+            if count != ready:
+                ready = count
+                print(
+                    f"{ready}/{len(lanes)} workflows returning tagged predictions",
+                    flush=True,
+                )
+            if ready == len(lanes):
+                break
+            if time.monotonic() > until:
+                raise TimeoutError("Timed out warming up concurrent previews")
+            await asyncio.sleep(0.25)
+        epoch = time.monotonic() + 0.1
+        for s in [*senders, *lanes]:
+            s.epoch = epoch
+        consumer = asyncio.create_task(consume(lanes, epoch))
+        tasks.append(consumer)
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        decode.shutdown(wait=True)
+        for result in results:
+            if isinstance(result, Exception):
+                raise result
