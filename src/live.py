@@ -16,7 +16,8 @@ from labinputs import LabDetector, aligned_rig
 from labinputs.accelerate import backends, configure
 from labtrack import LiveTracker
 from liveview import LiveView
-from pose import PoseEstimator
+from pose import Pose, PoseEstimator
+from labinputs.cloudpose import observations
 from prepare import RUN
 from streams import RATE, Recording, Sender, run_streams
 from viewer import FEATURED
@@ -39,7 +40,7 @@ class Fusion:
         print("Local inference", backends(self.detector), flush=True)
         self.pose = (
             PoseEstimator(rig, people=opts.poses == "all")
-            if opts.poses != "off"
+            if opts.poses != "off" and not opts.cloud_pose
             else None
         )
         self.shown = (
@@ -66,7 +67,14 @@ class Fusion:
             c: self.jpeg.submit(_jpeg, images[c]) for c in self.shown if c in images
         }
         poses = {}
-        if self.pose:
+        if self.opts.cloud_pose and self.opts.poses != "off":
+            for c in self.shown:
+                poses[c] = [
+                    Pose(h, h.cloud_joints, h.score)
+                    for h in groups.get(c, [])
+                    if h.identity and (h.vehicle or self.opts.poses == "all")
+                ]
+        elif self.pose:
             for c in self.shown:
                 hits = [h for h in groups.get(c, []) if h.identity]
                 if hits:
@@ -77,6 +85,11 @@ class Fusion:
         self.refreshes += 1
 
     def detect(self, args):
+        if self.opts.cloud_pose:
+            name, cam, image, predictions = args
+            return observations(
+                name, cam, predictions, self.detector.motion(name, image)
+            )
         return self.detector.detect(*args, describe=False)
 
     def update(self, index, items, epoch, fallback):
@@ -200,11 +213,33 @@ def fill_missing(index, previous, items, senders):
     return local
 
 
+def pose_window(senders, end, width):
+    """Take at most one result per lane from this fixed source-time interval.
+
+    Late groups never roll the live clock back or replace a newer result. Keep
+    future results for the next interval. No observation is used twice.
+    """
+    items = {}
+    for lane in senders:
+        candidate = None
+        while lane.results and lane.results[0][0] < end:
+            frame, row = lane.results.popleft()
+            if frame >= end - width:
+                candidate = row
+        if candidate is not None:
+            items.update(candidate)
+    if not items:
+        return None
+    return max(v[0] for v in items.values()), items
+
+
 async def fuse(worker, pool, senders, epoch):
     """Never block publishers on local processing or rewind to a late observation."""
     opts = worker.opts
     previous = -1
     waiting = None
+    window = opts.pose_window if opts.cloud_pose else 0
+    end = window
     report = 0
     loop = asyncio.get_running_loop()
     while True:
@@ -221,8 +256,16 @@ async def fuse(worker, pool, senders, epoch):
             raise RuntimeError("No fresh cloud results for 10 seconds")
         if waiting is None and any(s.results for s in senders):
             waiting = now
-        partial = waiting is not None and now - waiting >= 0.045
-        batch = synchronized(senders, previous, partial)
+        if window:
+            # Allow for network and GPU jitter, with a fixed wall-clock bound.
+            if end > opts.seconds * RATE or now < end / RATE + 0.80:
+                await asyncio.sleep(0.004)
+                continue
+            batch = pose_window(senders, end, window)
+            end += window
+        else:
+            partial = waiting is not None and now - waiting >= 0.045
+            batch = synchronized(senders, previous, partial)
         if batch is None:
             await asyncio.sleep(0.004)
             continue
@@ -282,6 +325,7 @@ def run(opts):
                 dict(list(sources.items())[i::n]),
                 opts.seconds,
                 paired=sessions == 8,
+                cloud_pose=opts.cloud_pose,
             )
             for i in range(n)
         ]
@@ -313,6 +357,8 @@ def run(opts):
                 seconds=opts.seconds,
                 start=opts.start,
                 detector=opts.detector,
+                cloud_pose=opts.cloud_pose,
+                pose_window=opts.pose_window if opts.cloud_pose else 0,
                 live_backends=backends(worker.detector),
                 target_fps=RATE,
                 updates=len(worker.rows),

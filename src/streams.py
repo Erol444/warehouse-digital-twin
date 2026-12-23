@@ -185,7 +185,9 @@ def separate(out, grid, names, row_index=None):
 
 
 class Sender(VideoStreamTrack):
-    def __init__(self, sources, seconds, *, paired=False):
+    def __init__(self, sources, seconds, *, paired=False, cloud_pose=False):
+        self.cloud_pose = cloud_pose
+        self.pose_counts = [0, 0]
         super().__init__()
         self.names = list(sources)
         self.name = ",".join(self.names)
@@ -200,7 +202,7 @@ class Sender(VideoStreamTrack):
             self.lanes = []
             for i in (0, 1):
                 part = dict(list(sources.items())[i * self.grid : (i + 1) * self.grid])
-                lane = Sender(part, seconds)
+                lane = Sender(part, seconds, cloud_pose=cloud_pose)
                 lane.row_index = i
                 lane.grid = self.grid
                 self.lanes.append(lane)
@@ -289,7 +291,7 @@ class Sender(VideoStreamTrack):
                     subset = {name: img[name] for name in lane.names}
                     lane.raw.append((n, subset))
                     lane.recent[n + 1] = subset
-                    while len(lane.recent) > 45:
+                    while len(lane.recent) > (90 if lane.cloud_pose else 45):
                         lane.recent.popitem(last=False)
             if self.epoch is not None and now >= self.epoch:
                 self.next = n + 1
@@ -298,6 +300,20 @@ class Sender(VideoStreamTrack):
         except Exception as exc:
             self.error = type(exc).__name__
             raise RuntimeError(f"{self.name} capture failed") from None
+
+    def unpack(self, out):
+        if self.cloud_pose:
+            from labinputs.cloudpose import split_poses
+
+            side = (
+                ROW_TILE
+                if self.row_index is not None
+                else SIDE
+                if self.grid == 1
+                else TILE
+            )
+            return split_poses(out, self.grid, self.names, self.row_index, side)
+        return separate(out, self.grid, self.names, self.row_index)
 
     def accept(self, event):
         out = event["outputs"]
@@ -312,7 +328,7 @@ class Sender(VideoStreamTrack):
                 continue
             number = int(key)
             if number == 0:
-                separate(out["predictions"], self.grid, self.names, self.row_index)
+                self.unpack(out["predictions"])
                 self.ready.set()
                 continue
             if self.epoch is None or number <= self.last:
@@ -328,7 +344,11 @@ class Sender(VideoStreamTrack):
             )
             if event.get("latencyMs") is not None:
                 self.service.append(event["latencyMs"])
-            groups = separate(out["predictions"], self.grid, self.names, self.row_index)
+            groups = self.unpack(out["predictions"])
+            if self.cloud_pose:
+                for group in groups.values():
+                    for p in group:
+                        self.pose_counts[int(p[0])] += 1
             self.latest = {
                 k: (number - 1, img, groups[k])
                 for k, img in image.items()
@@ -347,6 +367,11 @@ class Sender(VideoStreamTrack):
         return dict(
             sent=self.sent,
             camera_matches=self.counts,
+            **(
+                {"matched_poses": dict(zip(("person", "forklift"), self.pose_counts))}
+                if self.cloud_pose
+                else {}
+            ),
             matched=self.received,
             expired=self.missing,
             result_gaps=self.gaps,
@@ -436,6 +461,10 @@ async def camera(api, model, sender, size, slots, barrier):
                     if lane.row_index is None
                     else row_specification(model, lane.row_index, len(lane.names))
                 )
+                if lane.cloud_pose:
+                    from labinputs.cloudpose import pose_workflow
+
+                    spec = pose_workflow(spec)
                 job = await stack.enter_async_context(
                     managed(api.job(sid, spec, fps=RATE, size=size))
                 )
@@ -460,7 +489,7 @@ async def run_streams(api, model, senders, consume, size="s"):
         for s in senders
     ]
     try:
-        until = time.monotonic() + 135
+        until = time.monotonic() + (270 if any(s.cloud_pose for s in lanes) else 135)
         ready = -1
         while True:
             for task in tasks:

@@ -116,3 +116,22 @@ For a new managed run, create a private object detection project. Import COCO im
 ```
 
 A training cap requires a supported workspace plan. Upload, storage, version generation and streaming have separate charges. Check the completed epoch count before comparing runs. To test the trained model use `demo.py --model-id WORKSPACE/MODEL --detector rfdetr` from the project root. The default tracking combination uses the local CNN for people, so use the detector-only mode to isolate the effect of a new set of box weights.
+
+## Two-stage fisheye keypoints
+
+[ONNX](https://github.com/Erol444/warehouse-digital-twin/releases/download/v4.0.0/warehouse-fisheye-pose-onnx.zip) · [PyTorch](https://github.com/Erol444/warehouse-digital-twin/releases/download/v4.0.0/warehouse-fisheye-pose-torch.zip) · [Cloud Streaming benchmark](../README.md#cloud-keypoints-for-people-and-forklifts)
+
+After the normal preparation step, run from the repository root. This example runs locally on CPU.
+
+```bash
+curl -fL https://github.com/Erol444/warehouse-digital-twin/releases/download/v4.0.0/warehouse-fisheye-pose-onnx.zip -o run/pose-models.zip
+echo '89d05c73c43a0bc536ebb3c4559113efe5eb98d8045a6f56bfed30c54786d605  run/pose-models.zip' | shasum -a 256 -c -
+unzip -qo run/pose-models.zip -d run/two-stage
+uv run --frozen python training/predict_pose.py run/two-stage run/images/F19.png > run/poses-F19.json
+```
+
+The output contains boxes, named joints and scores in the original 1024 × 1024 image. The sample implements the crop transform and per-class slot selection. Deployment-specific filtering and rounding can change the results. Use a separate two-stage deployment for live inference.
+
+Training used 4,320 simulated frames from Shift 02, with 3,600 train, 600 validation and 120 test images. Roboflow recorded 19 epochs for RF-DETR Small and 30 for RF-Pose Small. The detector uses 1024 × 1024 RGB. The head takes 256 × 240 RGB crops and a scale input. Slots 0–8 describe a forklift, starting with its floor anchor. Slots 9–25 are the 17 human joints. See the included metadata for exact names. The ONNX archive SHA-256 is checked above. The PyTorch archive SHA-256 is `acb06c8bf6a6a662f06fef11ee4dd4ce43f3c3221149c7c626c001661cf88c89`.
+
+The two-stage RF-Pose head uses Meta DINOv3 and is distributed under the [DINOv3 license](../assets/pose/DINOv3-LICENSE.md). Both archives include that license and the [Apache 2.0 text](../assets/pose/Apache-2.0.txt). The repository's MIT license covers original code and documentation.

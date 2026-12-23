@@ -97,6 +97,14 @@ class Cloud:
                 processorSize=f"gpu-{size}-v1",
                 recoveryPolicy="none",
                 maxFps=fps,
+                **(
+                    {"captureBufferSize": 1}
+                    if any(
+                        "keypoint_detection_model" in step["type"]
+                        for step in spec["steps"]
+                    )
+                    else {}
+                ),
             ),
         )["job"]
         path = "/video-jobs/v1/" + quote(job["id"], safe="")

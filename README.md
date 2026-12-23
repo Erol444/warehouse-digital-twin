@@ -81,6 +81,29 @@ uv run --frozen warehouse --sessions 8 --gpu small --seconds 120
 
 [Cloud Streaming](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming) assigns each job one source and one GPU size. This layout groups views before publishing. It doesn't require a separate publisher per physical camera. It changes the detector input resolution, so the comparison with four jobs is not an isolated GPU benchmark. Eight Small jobs cost 0.8 credits/hour at standard rates. Eight Large jobs (`--gpu large`) cost 3.2 credits/hour. Our eight-Large test timed out after only three jobs returned results in the 135-second startup window. All jobs were cancelled. Allocation depends on service capacity.
 
+### Cloud keypoints for people and forklifts
+
+[Download both ONNX models](https://github.com/Erol444/warehouse-digital-twin/releases/download/v4.0.0/warehouse-fisheye-pose-onnx.zip) · [PyTorch checkpoints](https://github.com/Erol444/warehouse-digital-twin/releases/download/v4.0.0/warehouse-fisheye-pose-torch.zip) · [Run on one image](training/#two-stage-fisheye-keypoints) · [Live benchmark data](https://github.com/Erol444/warehouse-digital-twin/releases/download/v4.0.0/live-fisheye-pose.zip)
+
+Use `--cloud-pose` with a hosted two-stage model accessible to your Roboflow workspace. The original hosted deployment is private. The public weights run locally using the example above. The Nano `--deploy` command only provisions the box model.
+
+```bash
+# Set POSE_MODEL_ID to your own two-stage model ID and export ROBOFLOW_API_KEY first.
+uv run --frozen warehouse --cloud-pose --model-id "${POSE_MODEL_ID:?Set POSE_MODEL_ID}" \
+  --gpu small --sessions 8 --seconds 120 --no-viewer
+```
+
+RF-DETR Small detects people and forklifts. RF-Pose Small predicts their joints in the same workflow. Each job receives four or five views. The client restores keypoints to native camera coordinates, projects the forklift floor anchor and person ankle midpoint to the floor, and applies Camera Lab tracking with local OSNet. This mode disables local contact and pose inference. The tracker still combines contact evidence with its height prior.
+
+| Live Shift 03, eight Small jobs | Matched FPS per camera | Mean views per update | Updates/s | Median delay | People IDF1 / switches | Forklifts IDF1 / switches |
+|---|---:|---:|---:|---:|---:|---:|
+| Low delay, `--pose-window 0` | 2.95 | 4.7 | 8.10 | 493 ms | 17.63% / 60 | 46.23% / 5 |
+| Buffered, `--pose-window 10` (cloud pose default) | 3.40 | 32.4 | 3.00 | 862 ms | 78.68% / 21 | 98.16% / 0 |
+
+Both wall-clock runs covered the same 120 seconds of simulated footage on 36 cameras. Input video runs at 30 FPS. The buffered run matched 14,681 of 129,600 possible camera frames. Individual views ranged from 2.23 to 4.65 FPS. Each 384 px tile is resized for the detector. Drivers were especially hard to see. Only 682 of 4,320 driver observations matched in the buffered run. The main demo retains the faster Nano hybrid default.
+
+The buffered mode takes the newest available observation per camera in each ten-frame interval, waiting up to 800 ms after the interval ends. Late results expire. The tracker never rewinds. Delay is measured from the newest contributing source frame. The two runs had different service speeds, so the comparison includes both synchronization and throughput changes. The [same scorer](src/labbenchmark/#score-an-existing-live-recording) evaluates the saved source-time tracks at 6 Hz. To reproduce scores, unzip the benchmark data and supply `--live sync8` or `--live small8` to that scorer.
+
 ### Measured live performance
 
 Each row is a separate wall-clock run of the entire two-minute Shift 03 on an M4 Max. All 36 cameras returned detections or empty prediction lists with verified frame indices. The detector, fusion and Rerun run at different rates. The results below use the recorded feeds, the default six pose panes and the headless Rerun recorder.

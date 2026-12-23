@@ -58,6 +58,18 @@ def arguments():
         choices=("rfdetr", "cnn", "hybrid", "split_hybrid"),
         help="Live default uses the CNN for people and both models for trucks. cnn alone is offline.",
     )
+    p.add_argument(
+        "--cloud-pose",
+        action="store_true",
+        help="Use a hosted warehouse keypoint model for floor contacts and overlays. Requires --model-id.",
+    )
+    p.add_argument(
+        "--pose-window",
+        type=int,
+        choices=(0, 5, 10, 15),
+        default=10,
+        help="Source frames per cloud pose fusion window at 30 FPS. Zero selects the low-delay synchronizer.",
+    )
     p.add_argument("--poses", choices=("all", "forklifts", "off"), default="all")
     p.add_argument(
         "--deploy",
@@ -115,6 +127,10 @@ def arguments():
         or args.local
         or args.detector == "cnn"
     )
+    if args.cloud_pose:
+        if not args.live or not args.model_id or args.detector not in (None, "rfdetr"):
+            p.error("--cloud-pose requires live --model-id and no local detector")
+        args.detector = "rfdetr"
     if args.detector is None:
         args.detector = "split_hybrid" if args.live else "rfdetr"
     if not args.live and args.detector == "split_hybrid":
