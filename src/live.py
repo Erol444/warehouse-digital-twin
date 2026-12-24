@@ -15,6 +15,7 @@ from deploy import provision
 from labinputs import LabDetector, aligned_rig
 from labinputs.accelerate import backends, configure
 from labtrack import LiveTracker
+from labtrack.reid import EventReID
 from liveview import LiveView
 from pose import Pose, PoseEstimator
 from labinputs.cloudpose import observations
@@ -37,6 +38,17 @@ class Fusion:
         self.tracker = LiveTracker(rig)
         self.detector = LabDetector(opts.detector)
         configure(self.detector, opts.live_backend)
+        if (
+            opts.cloud_pose
+            and opts.live_backend == "cpu"
+            and (
+                self.detector.contact is not None
+                or self.detector.reid.get_providers() != ["CPUExecutionProvider"]
+            )
+        ):
+            raise RuntimeError(
+                "CPU cloud pose requires hosted contacts and CPU-only Re-ID"
+            )
         print("Local inference", backends(self.detector), flush=True)
         self.pose = (
             PoseEstimator(rig, people=opts.poses == "all")
@@ -58,6 +70,8 @@ class Fusion:
         self.rows = []
         self.log = (run / "live.jsonl").open("w", buffering=1)
         self.described = dict.fromkeys(names, -1.0)
+        self.reid_events = EventReID() if opts.reid_policy == "events" else None
+        self.reid_embeddings = self.reid_batches = 0
         self.timings = []
         self.stages = []
 
@@ -102,24 +116,35 @@ class Fusion:
         groups = dict(zip(items, self.local.map(self.detect, batch)))
         images = {name: v[1] for name, v in items.items()}
         detected = time.monotonic()
-        # Bound the local OSNet workload, rotating the least recently seen views.
-        due = sorted(
-            (c for c in items if t - self.described[c] >= 0.16), key=self.described.get
+        hits = [h for group in groups.values() for h in group]
+        if self.reid_events:
+            selected = self.reid_events.select(
+                self.tracker, hits, t, self.opts.reid_batch, self.opts.reid_per_view
+            )
+        else:
+            # Rotate the least recently described cameras, as in the baseline.
+            due = sorted(
+                (c for c in items if t - self.described[c] >= 0.16),
+                key=self.described.get,
+            )[: self.opts.reid_batch]
+            selected = {
+                c: sorted(
+                    (h for h in groups[c] if not h.vehicle), key=lambda h: -h.score
+                )[: self.opts.reid_per_view]
+                for c in due
+            }
+            for c in due:
+                self.described[c] = t
+        self.detector.describe([images[c] for c in selected], selected.values())
+        embedded = sum(
+            h.descriptor is not None for group in selected.values() for h in group
         )
-        due = due[: self.opts.reid_batch]
-        # Avoid spending the descriptor budget on low-confidence background peaks.
-        # Preserve every detection for geometric association.
-        candidates = [
-            sorted((h for h in groups[c] if not h.vehicle), key=lambda h: -h.score)[
-                : self.opts.reid_per_view
-            ]
-            for c in due
-        ]
-        self.detector.describe([images[c] for c in due], candidates)
-        for c in due:
-            self.described[c] = t
+        self.reid_embeddings += embedded
+        self.reid_batches += int(embedded > 0)
         described = time.monotonic()
-        tracks = self.tracker.update([h for g in groups.values() for h in g], t)
+        tracks = self.tracker.update(hits, t)
+        if self.reid_events:
+            self.reid_events.record(self.tracker, t)
         # A slow skeleton fit can skip a visualization tick, never hold up association.
         if self.pending is None or self.pending.done():
             if self.pending:
@@ -258,7 +283,7 @@ async def fuse(worker, pool, senders, epoch):
             waiting = now
         if window:
             # Allow for network and GPU jitter, with a fixed wall-clock bound.
-            if end > opts.seconds * RATE or now < end / RATE + 0.80:
+            if end > opts.seconds * RATE or now < end / RATE + opts.pose_wait_ms / 1000:
                 await asyncio.sleep(0.004)
                 continue
             batch = pose_window(senders, end, window)
@@ -282,8 +307,36 @@ async def fuse(worker, pool, senders, epoch):
         )
 
 
+async def check_publishers(senders, seconds):
+    """Exercise the actual publisher hot path without opening any cloud jobs."""
+    from streams import decode_pool
+
+    async def measure(sender):
+        while sender.next < sender.limit:
+            await sender.recv()
+            # No cloud replies arrive to release the buffered originals.
+            for lane in sender.lanes:
+                lane.recent.clear()
+                lane.raw.clear()
+        return sender.lanes[0].sent / max(seconds, time.monotonic() - sender.epoch)
+
+    with decode_pool(senders):
+        await asyncio.gather(*(s.recv() for s in senders))
+        epoch = time.monotonic() + 0.1
+        for sender in senders:
+            sender.epoch = epoch
+        rates = await asyncio.gather(*(measure(s) for s in senders))
+    print(f"Local publisher FPS (target {RATE}):", ", ".join(f"{r:.2f}" for r in rates))
+    if min(rates) < RATE * 0.95:
+        raise SystemExit(
+            "A publisher missed 95% of target FPS before network or inference."
+        )
+
+
 def run(opts):
     cv.setNumThreads(1)
+    if opts.live_backend == "cpu":
+        cv.ocl.setUseOpenCL(False)
     with ExitStack() as stack:
         if opts.site:
             from liveinputs import open_site
@@ -294,9 +347,10 @@ def run(opts):
             root = RUN / "site"
         else:
             root = RUN
-            rig = json.loads((RUN / "estimates.json").read_text())
-            if not opts.fresh_rig:
-                rig = aligned_rig(rig)
+            if not opts.publisher_check:
+                rig = json.loads((RUN / "estimates.json").read_text())
+                if not opts.fresh_rig:
+                    rig = aligned_rig(rig)
             sources = {}
             for name in opts.cameras:
                 reader = Recording(RUN / "videos" / f"{name}.mp4", opts.start)
@@ -304,9 +358,9 @@ def run(opts):
                 sources[name] = reader
         root.mkdir(exist_ok=True, parents=True)
         sessions = opts.sessions or (8 if len(sources) == 36 else 4)
-        if len(sources) > 9 * min(4, sessions):
+        if len(sources) > min(36, 18 * sessions):
             raise SystemExit(
-                "At most nine cameras per publisher and 36 total. Increase --sessions or reduce the camera list."
+                "At most 18 cameras per publisher and 36 total. Increase --sessions or reduce the camera list."
             )
         deadline = time.monotonic() + 15
         while missing := [name for name, s in sources.items() if s.read(0) is None]:
@@ -315,8 +369,6 @@ def run(opts):
                     f"No frames from {missing}. Check URLs, certificates and configured resolution."
                 )
             time.sleep(0.1)
-        model = opts.model_id or provision(RUN, opts.deploy)
-        api = Cloud()
         if sessions == 8 and len(sources) < 8:
             raise SystemExit("Eight sessions require at least eight cameras.")
         n = min(4, sessions, len(sources))
@@ -329,6 +381,17 @@ def run(opts):
             )
             for i in range(n)
         ]
+        if opts.pose_diameter:
+            from labinputs.packing import PoseLayout
+
+            for sender in senders:
+                sender.layout = PoseLayout(opts.pose_diameter, sender.names)
+                if sessions == 8:
+                    sender.layout.split_jobs(sender.lanes)
+        if opts.publisher_check:
+            return asyncio.run(check_publishers(senders, opts.seconds))
+        model = opts.model_id or provision(RUN, opts.deploy)
+        api = Cloud()
         lanes = [lane for s in senders for lane in s.lanes]
         size = opts.gpu[0]
         estimate = (
@@ -344,22 +407,36 @@ def run(opts):
         stack.callback(lambda: pool.submit(worker.close).result())
         (root / "tracking-rig.json").write_text(json.dumps(rig))
         (root / "tracks.json").unlink(missing_ok=True)
+        completed = False
         try:
             asyncio.run(
                 run_streams(api, model, senders, partial(fuse, worker, pool), size)
+            )
+            completed = bool(worker.rows) and all(
+                min(s.counts.values()) > 0 for s in lanes
             )
         finally:
             if worker.pending:
                 worker.pending.result()
             stats = dict(
+                completed=completed,
+                last_update_frame=worker.rows[-1]["frame"] if worker.rows else None,
+                source_mode="site" if opts.site else "recording",
                 model=model,
                 gpu=opts.gpu,
                 seconds=opts.seconds,
                 start=opts.start,
                 detector=opts.detector,
                 cloud_pose=opts.cloud_pose,
+                pose_diameter=opts.pose_diameter,
                 pose_window=opts.pose_window if opts.cloud_pose else 0,
+                pose_wait_ms=opts.pose_wait_ms
+                if opts.cloud_pose and opts.pose_window
+                else 0,
                 live_backends=backends(worker.detector),
+                reid_policy=opts.reid_policy,
+                reid_embeddings=worker.reid_embeddings,
+                reid_batches=worker.reid_batches,
                 target_fps=RATE,
                 updates=len(worker.rows),
                 median_local_ms=dict(

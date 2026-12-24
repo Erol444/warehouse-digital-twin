@@ -47,7 +47,9 @@ def demo_tick(row):
 def from_live(rows, stats):
     """Sample only the latest state at or before each 6 Hz source tick, for up to 0.5 s."""
     if (
-        stats.get("seconds") != 120
+        stats.get("completed") is False
+        or stats.get("source_mode", "recording") != "recording"
+        or stats.get("seconds") != 120
         or stats.get("start", 0) != 0
         or stats.get("target_fps", 30) != 30
     ):

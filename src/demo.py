@@ -15,6 +15,11 @@ from prepare import CAMERAS, RUN, blender, build, calibration_current, fetch, so
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
+        "--publisher-check",
+        action="store_true",
+        help="Time local recording decode, packing and encoding without connecting to Roboflow (10 s by default).",
+    )
+    p.add_argument(
         "--seconds",
         type=int,
         help="Duration (120 seconds live, 6 seconds for v2 replay)",
@@ -61,7 +66,19 @@ def arguments():
     p.add_argument(
         "--cloud-pose",
         action="store_true",
-        help="Use a hosted warehouse keypoint model for floor contacts and overlays. Requires --model-id.",
+        help="Use hosted single-stage RF-DETR keypoints or RF-DETR + RF-Pose for floor contacts and overlays. Requires --model-id.",
+    )
+    p.add_argument(
+        "--pose-diameter",
+        choices=(341, 384, 512, 640),
+        type=int,
+        help="Effective fisheye diameter in a fixed 1024px hosted pose image. For 36 cameras use four sessions (three at 512, eight at 384).",
+    )
+    p.add_argument(
+        "--pose-wait-ms",
+        type=int,
+        default=800,
+        help="Maximum wait after a cloud pose fusion window ends, in milliseconds (0-800).",
     )
     p.add_argument(
         "--pose-window",
@@ -76,7 +93,9 @@ def arguments():
         action="store_true",
         help="Install the release weights into your Roboflow workspace if absent",
     )
-    p.add_argument("--model-id", help="Use an existing two-class RF-DETR deployment")
+    p.add_argument(
+        "--model-id", help="Use an existing warehouse detection or keypoint deployment"
+    )
     p.add_argument(
         "--example",
         action="store_true",
@@ -105,6 +124,12 @@ def arguments():
         help="Only use the new calibration for this recording",
     )
     p.add_argument(
+        "--reid-policy",
+        choices=("periodic", "events"),
+        default="periodic",
+        help="Rotate through cameras or use OSNet on new, ambiguous and returning people with a 5 s refresh.",
+    )
+    p.add_argument(
         "--reid-batch", type=int, default=4, help="Maximum cameras per OSNet update"
     )
     p.add_argument(
@@ -127,8 +152,31 @@ def arguments():
         or args.local
         or args.detector == "cnn"
     )
+    if args.publisher_check and (
+        not args.live or args.site or args.deploy or args.rebuild
+    ):
+        p.error(
+            "--publisher-check only supports the demo recordings without deployment or reconstruction"
+        )
+    if not 0 <= args.pose_wait_ms <= 800:
+        p.error("--pose-wait-ms must be between 0 and 800")
+    if args.pose_wait_ms != 800 and not (args.cloud_pose and args.pose_window):
+        p.error("--pose-wait-ms requires --cloud-pose and a positive --pose-window")
+    if args.pose_diameter is not None:
+        if not args.cloud_pose or (
+            args.sessions != 4
+            and not (args.pose_diameter == 512 and args.sessions == 3)
+            and not (args.pose_diameter == 384 and args.sessions == 8)
+        ):
+            p.error(
+                "--pose-diameter requires --cloud-pose and --sessions 4 (or 3 at 512, 8 at 384)"
+            )
     if args.cloud_pose:
-        if not args.live or not args.model_id or args.detector not in (None, "rfdetr"):
+        if (
+            not args.live
+            or (not args.model_id and not args.publisher_check)
+            or args.detector not in (None, "rfdetr")
+        ):
             p.error("--cloud-pose requires live --model-id and no local detector")
         args.detector = "rfdetr"
     if args.detector is None:
@@ -147,12 +195,14 @@ def arguments():
         p.error(
             "--site takes all views and calibration from the given site file. Use a live run without demo-specific options."
         )
+    if args.reid_policy == "events" and not args.cloud_pose:
+        p.error("--reid-policy events requires --cloud-pose")
     if args.reid_per_view < 1:
         p.error("--reid-per-view must be positive")
     if args.reid_batch < 1:
         p.error("--reid-batch must be positive")
     if args.seconds is None:
-        args.seconds = 120 if args.live else 6
+        args.seconds = 10 if args.publisher_check else (120 if args.live else 6)
     if args.start is None:
         args.start = 0 if args.live else 14
     if args.hz is None:
@@ -182,7 +232,7 @@ def arguments():
         p.error("Use a positive interval within the 120 s shift.")
     if len(args.cameras) != len(set(args.cameras)):
         p.error("Duplicate camera ID.")
-    if not offline and not os.getenv("ROBOFLOW_API_KEY"):
+    if not offline and not args.publisher_check and not os.getenv("ROBOFLOW_API_KEY"):
         p.error(
             "Set ROBOFLOW_API_KEY or use --example, --local, --detector cnn or --prepare-only."
         )
@@ -191,7 +241,9 @@ def arguments():
 
 def main():
     opts = arguments()
-    if opts.site:
+    if opts.publisher_check:
+        fetch()
+    if opts.site or opts.publisher_check:
         from live import run
 
         return run(opts)

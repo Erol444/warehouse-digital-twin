@@ -25,6 +25,15 @@ TILE = 448
 RATE = 30
 
 
+def tile_side(grid):
+    # Fit dense batches into a single 1920 x 1080 pixel budget.
+    return {1: SIDE, 4: 384, 6: 320}.get(grid, TILE)
+
+
+def grid_rows(grid):
+    return 3 if grid in (4, 6) else grid
+
+
 def specification(model, grid=1):
     spec = workflow(model)
     spec["steps"][0]["images"] = "$steps.stamp.crops"
@@ -48,8 +57,8 @@ def specification(model, grid=1):
                 name="views",
                 type="roboflow_core/image_slicer@v2",
                 image="$inputs.image",
-                slice_width=TILE,
-                slice_height=TILE,
+                slice_width=tile_side(grid),
+                slice_height=tile_side(grid),
                 overlap_ratio_width=0.0,
                 overlap_ratio_height=0.0,
             ),
@@ -129,12 +138,21 @@ class Recording:
 
 
 def compose(images, grid, number, *, paired=False):
-    side = ROW_TILE if paired else SIDE if grid == 1 else TILE
-    rows = 2 if paired else grid
+    canvas, _ = _grid(images, grid, number, paired)
+    return canvas
+
+
+def _grid(inputs, grid, number, paired, index=None, pool=None):
+    """Read and shrink each camera in the same worker, retaining its original pixels."""
+    side = ROW_TILE if paired else tile_side(grid)
+    rows = 2 if paired else grid_rows(grid)
     canvas = np.zeros((rows * side, grid * side, 3), np.uint8)
-    for i, img in enumerate(images):
+
+    def tile(item):
+        i, source = item
+        img = source if index is None else source.read(index)
         if img is None:
-            continue
+            return None
         y, x = divmod(i, grid)
         cv.resize(
             img,
@@ -142,6 +160,11 @@ def compose(images, grid, number, *, paired=False):
             dst=canvas[y * side : (y + 1) * side, x * side : (x + 1) * side],
             interpolation=cv.INTER_LINEAR,
         )
+        return img
+
+    # Writes are disjoint. Consume in source order and join before stamping the QR.
+    run = pool.map if pool else map
+    images = list(run(tile, enumerate(inputs)))
     # Keep the media clock entirely in the first tile's unlit corner.
     qr = marker(number)
     if grid == 1 and not paired:
@@ -150,12 +173,12 @@ def compose(images, grid, number, *, paired=False):
         canvas[3:61, 3:61] = cv.resize(qr, (58, 58), interpolation=cv.INTER_NEAREST)[
             :, :, None
         ]
-    return canvas
+    return canvas, images
 
 
 def separate(out, grid, names, row_index=None):
-    side = ROW_TILE if row_index is not None else SIDE if grid == 1 else TILE
-    rows = 2 if row_index is not None else grid
+    side = ROW_TILE if row_index is not None else tile_side(grid)
+    rows = 2 if row_index is not None else grid_rows(grid)
     if (
         out.get("image", {}).get("width", side * grid) != side * grid
         or out.get("image", {}).get("height", side * rows) != side * rows
@@ -186,13 +209,16 @@ def separate(out, grid, names, row_index=None):
 
 class Sender(VideoStreamTrack):
     def __init__(self, sources, seconds, *, paired=False, cloud_pose=False):
+        self.layout = None
         self.cloud_pose = cloud_pose
         self.pose_counts = [0, 0]
         super().__init__()
         self.names = list(sources)
         self.name = ",".join(self.names)
         self.sources = sources
-        self.grid = int(np.ceil(np.sqrt(len(sources))))
+        if len(sources) > 18:
+            raise ValueError("At most 18 cameras per publisher")
+        self.grid = 6 if len(sources) > 12 else int(np.ceil(np.sqrt(len(sources))))
         self.row_index = None
         self.lanes = [self]
         if paired:
@@ -220,6 +246,7 @@ class Sender(VideoStreamTrack):
         self.raw = deque(maxlen=24)
         self.gaps = 0
         self.last = 0
+        self.last_published = None
         self.error = None
         self.latency = []
         self.service = []
@@ -228,21 +255,30 @@ class Sender(VideoStreamTrack):
         self.decode = None
 
     def prepare(self, n, live, pts):
-        if n < self.limit:
-            if self.decode:
-                values = list(
-                    self.decode.map(lambda s: s.read(n), self.sources.values())
-                )
+        number = n + 1 if live else 0
+        if self.layout:
+            # Packed circles can overlap. Their masked writes must stay ordered.
+            if n < self.limit:
+                run = self.decode.map if self.decode else map
+                values = run(lambda s: s.read(n), self.sources.values())
                 self.last_image = dict(zip(self.names, values))
-            else:
-                self.last_image = {
-                    name: source.read(n) for name, source in self.sources.items()
-                }
+            canvas = self.layout.compose(self.last_image.values(), marker(number))
+        else:
+            read = n < self.limit
+            canvas, values = _grid(
+                self.sources.values() if read else self.last_image.values(),
+                self.grid,
+                number,
+                paired=len(self.lanes) > 1,
+                index=n if read else None,
+                pool=self.decode,
+            )
+            if read:
+                self.last_image = dict(zip(self.names, values))
         images = self.last_image
-        canvas = compose(
-            images.values(), self.grid, n + 1 if live else 0, paired=len(self.lanes) > 1
-        )
-        frame = VideoFrame.from_ndarray(canvas, format="bgr24")
+        # The canvas stays alive through encode. Avoid copying another ~4 MB per
+        # packet into an intermediate BGR buffer before x264's YUV conversion.
+        frame = VideoFrame.from_numpy_buffer(canvas, format="bgr24")
         if self.encoder is None:
             codec = av.CodecContext.create("libx264", "w")
             codec.width, codec.height = frame.width, frame.height
@@ -289,7 +325,11 @@ class Sender(VideoStreamTrack):
                 for lane in self.lanes:
                     lane.sent += 1
                     subset = {name: img[name] for name in lane.names}
-                    lane.raw.append((n, subset))
+                    lane.last_published = n
+                    # Only local contact fallback reads raw. Cloud pose matches
+                    # originals by tag in recent and never uses that fallback.
+                    if not lane.cloud_pose:
+                        lane.raw.append((n, subset))
                     lane.recent[n + 1] = subset
                     while len(lane.recent) > (90 if lane.cloud_pose else 45):
                         lane.recent.popitem(last=False)
@@ -302,17 +342,20 @@ class Sender(VideoStreamTrack):
             raise RuntimeError(f"{self.name} capture failed") from None
 
     def unpack(self, out):
+        if self.layout:
+            return self.layout.unpack(out)
         if self.cloud_pose:
             from labinputs.cloudpose import split_poses
 
-            side = (
-                ROW_TILE
-                if self.row_index is not None
-                else SIDE
-                if self.grid == 1
-                else TILE
+            side = ROW_TILE if self.row_index is not None else tile_side(self.grid)
+            return split_poses(
+                out,
+                self.grid,
+                self.names,
+                self.row_index,
+                side,
+                rows=grid_rows(self.grid),
             )
-            return split_poses(out, self.grid, self.names, self.row_index, side)
         return separate(out, self.grid, self.names, self.row_index)
 
     def accept(self, event):
@@ -366,6 +409,8 @@ class Sender(VideoStreamTrack):
 
         return dict(
             sent=self.sent,
+            last_published_frame=self.last_published,
+            last_matched_frame=self.last - 1 if self.last else None,
             camera_matches=self.counts,
             **(
                 {"matched_poses": dict(zip(("person", "forklift"), self.pose_counts))}
@@ -461,7 +506,9 @@ async def camera(api, model, sender, size, slots, barrier):
                     if lane.row_index is None
                     else row_specification(model, lane.row_index, len(lane.names))
                 )
-                if lane.cloud_pose:
+                if lane.layout:
+                    spec = lane.layout.specification(model)
+                elif lane.cloud_pose:
                     from labinputs.cloudpose import pose_workflow
 
                     spec = pose_workflow(spec)
@@ -476,11 +523,17 @@ async def camera(api, model, sender, size, slots, barrier):
                     raise RuntimeError(f"{sender.name} capture or transport failed")
 
 
-async def run_streams(api, model, senders, consume, size="s"):
+def decode_pool(senders):
+    """Share the decode budget across publishers in both preflight and live runs."""
     decode = ThreadPoolExecutor(12)
     for s in senders:
         if len(s.names) > 1:
             s.decode = decode
+    return decode
+
+
+async def run_streams(api, model, senders, consume, size="s"):
+    decode = decode_pool(senders)
     lanes = [lane for s in senders for lane in s.lanes]
     slots = asyncio.Semaphore(4)
     barrier = asyncio.Barrier(len(senders))

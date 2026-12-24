@@ -1,4 +1,23 @@
-# Fine-tune RF-DETR Nano on raw warehouse fisheye frames
+# Single-stage warehouse keypoints
+
+The [v5 release](https://github.com/Erol444/warehouse-digital-twin/releases/tag/v5.0.0) includes RF-DETR Keypoint Preview at 576 and 768 px. Each model detects both people and forklifts and predicts landmarks in the same pass. The 576 run logged 18 epochs and the 768 run logged 40. Both used 3,600 simulated Shift 02 training frames. Shift 03 was reserved for evaluation. The [benchmark archive](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/live-keypoints.zip) includes the training recipes and logged metrics in `single8/training.json` and `higher8/training.json`.
+
+After [preparing the demo](../#run-the-recorded-warehouse-live), try an exported model on one image with the locked CPU environment. Set `size=576` to try the other model.
+
+```bash
+size=768
+file="warehouse-fisheye-keypoints-${size}-onnx.zip"
+mkdir -p "run/keypoints-$size"
+curl -fL "https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/$file" -o "run/$file"
+unzip -qo "run/$file" -d "run/keypoints-$size"
+uv run --frozen python "run/keypoints-$size/predict.py" run/images/F00.png > "run/predictions-$size.json"
+```
+
+Inputs are RGB, stretched to a square, normalized and batched one image at a time. Use `object_class_id` to read the class metadata. Forklifts have nine points including a floor anchor at index 0. People have 17 points with ankles at indices 15 and 16. The example returns raw scores and pixel coordinates. Cloud Streaming applies its own scoring and the tracker also filters the fisheye disk.
+
+Both formats include class names, joint order, preprocessing, licenses and checksums. PyTorch checkpoints contain the model state under `model`. The public archives run independently of the private hosted deployments. See the [live instructions](../#single-stage-cloud-keypoints) for workspace requirements.
+
+## Fine-tune RF-DETR Nano on raw warehouse fisheye frames
 
 The [Shift 02 archive](https://github.com/Erol444/warehouse-digital-twin/releases/download/v2.0.0/shift02.zip) contains lossless 384 × 384 PNGs and COCO boxes for people and forklifts. Each image includes the entire circular view. The public footage used for the tracking benchmark comes from a separate run, Shift 03.
 
@@ -78,7 +97,9 @@ The detector outputs object boxes. The [pose models](../src/pose/) estimate keyp
 
 Check the [release](https://github.com/Erol444/warehouse-digital-twin/releases/tag/v2.0.0) copy with `shasum -a 256 outputs/fisheye-rfdetr.onnx`. The published graph has SHA-256 `34b3f37da6d8c546238b7ae4086ba2daf991e5780a1c0f0c960a27722e19d7aa`. An export from your own training run will have a different checksum.
 
-The ONNX graph accepts one RGB image as `rgb`, a uint8 array of shape `[1, 384, 384, 3]`. It includes ImageNet normalization and query decoding. Its float32 output `detections` has shape `[1, 300, 6]`, with the same columns as the validation predictions. Apply a confidence cutoff before use.
+Use `python export_onnx.py --dynamic-batch --output outputs/nano-batched.onnx` to accept a batch of independent frames shaped `[N, 384, 384, 3]`. This also checks the batched outputs against single-image PyTorch predictions. The resulting file is for local ONNX Runtime inference. This option leaves the hosted workflow unchanged.
+
+The default ONNX graph accepts one RGB image as `rgb`, a uint8 array of shape `[1, 384, 384, 3]`. It includes ImageNet normalization and query decoding. Its float32 output `detections` has shape `[1, 300, 6]`, with the same columns as the validation predictions. Apply a confidence cutoff before use.
 
 ```python
 import cv2

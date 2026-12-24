@@ -88,6 +88,32 @@ class CloudPoseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             lane.unpack(out)
 
+    def test_dense_pose_last_camera_and_padding(self):
+        for count, columns, side in [
+            (10, 4, 384),
+            (12, 4, 384),
+            (13, 6, 320),
+            (18, 6, 320),
+        ]:
+            with self.subTest(count=count):
+                lane = Sender(dict.fromkeys(map(str, range(count))), 1, cloud_pose=True)
+                tiles = [
+                    dict(
+                        image=dict(width=columns * side, height=3 * side),
+                        predictions=[],
+                    )
+                    for _ in range(columns * 3)
+                ]
+                row, col = divmod(count - 1, columns)
+                tiles[count - 1]["predictions"] = [
+                    detection(False, (col + 0.5) * side, (row + 0.5) * side)
+                ]
+                groups = lane.unpack(tiles)
+                self.assertEqual(len(groups), count)
+                np.testing.assert_allclose(groups[str(count - 1)][0][1], [512, 512])
+                with self.assertRaises(ValueError):
+                    lane.unpack(tiles[:-1])
+
     def test_single_camera(self):
         lane = Sender({"F19": None}, 1, cloud_pose=True)
         out = {

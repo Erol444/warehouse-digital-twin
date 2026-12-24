@@ -36,6 +36,11 @@ def main():
         "--output", type=Path, default=Path("outputs/fisheye-rfdetr.onnx")
     )
     parser.add_argument("--data", type=Path, default=Path("shift02"))
+    parser.add_argument(
+        "--dynamic-batch",
+        action="store_true",
+        help="Allow multiple independent frames per forward pass. Validate against single-frame PyTorch predictions.",
+    )
     args = parser.parse_args()
     torch.set_num_threads(3)
     model = (
@@ -72,6 +77,11 @@ def main():
             dynamo=False,
             input_names=["rgb"],
             output_names=["detections"],
+            dynamic_axes=(
+                {"rgb": {0: "batch"}, "detections": {0: "batch"}}
+                if args.dynamic_batch
+                else None
+            ),
             opset_version=17,
         )
     onnx.checker.check_model(str(args.output))
@@ -80,12 +90,26 @@ def main():
     sess = ort.InferenceSession(
         str(args.output), options, providers=["CPUExecutionProvider"]
     )
-    for name, frame, ref in zip(images, frames, expected, strict=True):
+    cases = [
+        (path.name, image, ref)
+        for path, image, ref in zip(images, frames, expected, strict=True)
+    ]
+    if args.dynamic_batch:
+        if len(frames) < 2:
+            parser.error(
+                "At least two validation images are required to verify batching."
+            )
+        cases.append(("batch", np.concatenate(frames), np.concatenate(expected)))
+    for name, frame, ref in cases:
         result = sess.run(None, {"rgb": frame})[0]
+        if result.shape != ref.shape:
+            raise ValueError(
+                f"Unexpected output shape {result.shape}, expected {ref.shape}"
+            )
         mask = (ref[..., 4] >= 0.10) | (result[..., 4] >= 0.10)
         a, b = ref[mask], result[mask]
         err = np.abs(a - b).max(axis=0, initial=0)
-        print(name.name, len(a), "max box px, confidence and class errors", err)
+        print(name, len(a), "max box px, confidence and class errors", err)
         np.testing.assert_allclose(a[:, :4], b[:, :4], atol=0.25, rtol=0)
         np.testing.assert_allclose(a[:, 4], b[:, 4], atol=0.001, rtol=0)
         np.testing.assert_array_equal(a[:, 5], b[:, 5])

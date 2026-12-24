@@ -2,6 +2,42 @@
 
 The original offline run reached **95.66% people IDF1 and 98.64% forklift IDF1** over the continuous two-minute Shift 03. Replaying Camera Lab from its archived observations reproduced every track ID and position across all 3,600 frames. The [earlier 48.39% people result](../benchmark/) came from the public demo's lightweight 3 Hz tracker. It used a different calibration, a smaller detection radius and different association rules.
 
+## Reproduce the v5 live comparison
+
+Three complete runs used the same simulated Shift 03 videos. Each run streamed the videos in real time, fused observations as they arrived and saved the resulting tracks. The commands below only score those saved outputs. They need no GPU, API key or cloud credits.
+
+From the repository root, after `uv sync --frozen`, run
+
+```bash
+mkdir -p run/v5
+curl -fL https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/live-keypoints.zip -o run/v5/live-keypoints.zip
+unzip -qo run/v5/live-keypoints.zip -d run/v5
+for name in control8 single8 higher8; do
+  uv run --frozen python -m labbenchmark.score run/v5/live-keypoints.zip \
+    --live "run/v5/$name" --json "run/v5/$name/rescored.json"
+done
+uv run --frozen python -m labbenchmark.keypoints run/v5/live-keypoints.zip
+```
+
+`control8` is the two-stage Small detector and Small pose model. `single8` and `higher8` are the single-stage 576 and 768 models. Compare each `rescored.json` with its `score.json`. You can also use `--live run` on your own complete run of this shift. An interrupted recording is ineligible.
+
+- **Identity** uses the full timeline, including periods with no cloud response. See [live scoring](#score-an-existing-live-recording) below. These are causal tracker outputs. Reference labels enter only during scoring.
+- **Pose** uses the intersection of camera IDs and exact source frame numbers on the 6 Hz reference grid. Each comparison includes empty predictions on returned frames. It excludes frames that any compared run missed. The scorer matches instances one to one. A pose needs at least half its landmarks within 10% of the longer box side. The floor contact score independently matches the ankle midpoint or forklift floor anchor using the same tolerance. These are project-specific F1 scores.
+- **Timing** in `results.csv` distinguishes sent FPS, matched FPS and global updates per second. Median delay uses the newest contributing source frame. CPU use covers the local client process during streaming, including encoding, tracking and recording. The viewer stayed closed.
+
+The archive contains JSON tracks, camera calibration, per-camera counts, video hashes, CPU measurements, pose arrays and training histories. Its public model names replace workspace IDs. For the offline Camera Lab replay below use the separate v3 archive.
+
+### Keypoint accuracy on shared frames
+
+The two single-stage runs returned predictions on 1,314 identical labeled camera frames across all 36 cameras. These frame-level F1 scores use the matching rule above. Identity scores in the [main table](../../#live-results-on-36-cameras) use the entire shift.
+
+| RF-DETR Keypoint | Person pose | Person contact | Forklift pose | Forklift contact |
+|---|---:|---:|---:|---:|
+| 576 | 25.40% | 52.24% | 32.61% | 64.57% |
+| 768 | 43.45% | 66.03% | 55.03% | 73.43% |
+
+The three-way overlap drops to 228 frames from 31 cameras. The archive also reports the larger pairwise comparisons. Compare models within the same intersection. The 768 run changed training duration and model input size together, so this comparison cannot isolate the effect of resolution.
+
 ## Compare detectors at 3 Hz
 
 Each method gets the same 12,960 images across 36 fisheyes, starting at frame 0 with a step of 10. All use the fixed site's Shift 02 video calibration aligned to the new reconstruction, the same on-disk float16 OSNet descriptors for each crop and the same tracker settings. `cnn` predicts centers and contact points. `rfdetr` uses local RF-DETR Nano boxes. `cloud_rf` replays Cloud Streaming boxes from the same fine-tune. Both RF branches estimate contacts from box centers. Hybrids keep local contact predictions, boost confidence on matches and add unmatched RF detections.

@@ -138,6 +138,56 @@ class StreamingTests(unittest.TestCase):
                 value = pixels[y * side + side // 2, x * side + side // 2].mean()
                 self.assertAlmostEqual(value, 20 * (i + 1) if i < n else 0, delta=5)
 
+    def test_dense_rectangular_publishers(self):
+        for count, columns, side in [
+            (10, 4, 384),
+            (12, 4, 384),
+            (13, 6, 320),
+            (18, 6, 320),
+        ]:
+            with self.subTest(count=count):
+                sources = {
+                    f"F{i:02}": Mock(
+                        read=Mock(
+                            return_value=np.full((64, 64, 3), 12 * (i + 1), np.uint8)
+                        )
+                    )
+                    for i in range(count)
+                }
+                sender = Sender(sources, 2)
+                self.assertEqual(sender.grid, columns)
+                packet, _ = sender.prepare(29, True, 90000)
+                (frame,) = av.CodecContext.create("h264", "r").decode(packet)
+                pixels = frame.to_ndarray(format="bgr24")
+                self.assertEqual(pixels.shape[:2], (side * 3, side * columns))
+                self.assertEqual(
+                    cv.QRCodeDetector().detectAndDecode(pixels[:66, :66])[0], "00000030"
+                )
+                slicer = specification("test/1", columns)["steps"][2]
+                self.assertEqual(
+                    (slicer["slice_width"], slicer["slice_height"]), (side, side)
+                )
+                boxes = []
+                for i in range(3 * columns):
+                    row, col = divmod(i, columns)
+                    x, y = col * side + side // 2, row * side + side // 2
+                    self.assertAlmostEqual(
+                        pixels[y, x].mean(), 12 * (i + 1) if i < count else 0, delta=5
+                    )
+                    boxes.append(prediction(x, y))
+                groups = sender.unpack(
+                    dict(
+                        image=dict(width=side * columns, height=side * 3),
+                        predictions=boxes,
+                    )
+                )
+                self.assertEqual(set(groups), set(sources))
+                for group in groups.values():
+                    self.assertEqual(len(group), 1)
+                    self.assertEqual((group[0]["x"], group[0]["y"]), (512, 512))
+        with self.assertRaises(ValueError):
+            Sender(dict.fromkeys(map(str, range(19))), 1)
+
     def test_split_detections_and_reject_resizing(self):
         groups = separate(
             {
@@ -354,6 +404,55 @@ class DualWorkflowTests(unittest.TestCase):
                 self.assertEqual(grouped[key][0]["x"], 512)
                 self.assertEqual(grouped[key][0]["y"], 512)
 
+    def test_parallel_tiles_preserve_source_colors_clock_and_padding(self):
+        rng = np.random.default_rng(37)
+        frames = [
+            rng.integers(0, 256, (100, 100, 3), dtype=np.uint8) if i != 3 else None
+            for i in range(9)
+        ]
+        sources = {
+            f"F{i:02}": Mock(read=Mock(return_value=img))
+            for i, img in enumerate(frames)
+        }
+        sender = Sender(sources, 2, paired=True, cloud_pose=True)
+        with streams.decode_pool([sender]):
+            canvas, originals = streams._grid(
+                sources.values(), 5, 41, True, index=40, pool=sender.decode
+            )
+        expected = np.zeros((768, 1920, 3), dtype=np.uint8)
+        for i, img in enumerate(frames):
+            sources[f"F{i:02}"].read.assert_called_once_with(40)
+            self.assertIs(originals[i], img)
+            if img is not None:
+                y, x = divmod(i, 5)
+                expected[384 * y : 384 * (y + 1), 384 * x : 384 * (x + 1)] = cv.resize(
+                    img, (384, 384), interpolation=cv.INTER_LINEAR
+                )
+        expected[3:61, 3:61] = cv.resize(
+            streams.marker(41), (58, 58), interpolation=cv.INTER_NEAREST
+        )[:, :, None]
+        np.testing.assert_array_equal(canvas, expected)
+
+    def test_cloud_pose_retains_originals_only_until_matched(self):
+        img = np.full((48, 48, 3), (12, 96, 220), np.uint8)
+        sources = {name: Mock(read=Mock(return_value=img)) for name in ("F01", "F02")}
+        sender = Sender(sources, 3, paired=True, cloud_pose=True)
+        sender.epoch = time.monotonic()
+        for lane in sender.lanes:
+            lane.epoch = sender.epoch
+            self.assertIsNone(lane.stats()["last_published_frame"])
+            self.assertIsNone(lane.stats()["last_matched_frame"])
+        asyncio.run(sender.recv())
+        for lane in sender.lanes:
+            self.assertFalse(lane.raw)
+            tag = next(iter(lane.recent))
+            self.assertEqual(lane.stats()["last_published_frame"], tag - 1)
+            with patch.object(lane, "unpack", return_value={lane.name: []}):
+                lane.accept(event(f"{tag:08}"))
+            self.assertFalse(lane.recent)
+            self.assertEqual(lane.stats()["last_matched_frame"], tag - 1)
+            self.assertIs(lane.latest[lane.name][1], img)
+
     def test_two_subscriptions_share_only_their_frame_clock(self):
         class Reader:
             def __init__(self, i):
@@ -370,6 +469,7 @@ class DualWorkflowTests(unittest.TestCase):
         self.assertTrue(packet.size)
         self.assertEqual((sender.encoder.width, sender.encoder.height), (1920, 768))
         a, b = sender.lanes
+        self.assertTrue(a.raw and b.raw)
         stamp = next(iter(a.recent))
         self.assertEqual(stamp, next(iter(b.recent)))
         a.accept(event(f"{stamp:08}"))

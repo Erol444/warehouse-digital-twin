@@ -63,6 +63,8 @@ class LabScores(unittest.TestCase):
         row = {"frame": 0, "tracks": []}
         for stats in (
             {"seconds": 30},
+            {"seconds": 120, "completed": False},
+            {"seconds": 120, "source_mode": "site"},
             {"seconds": 120, "start": 1},
             {"seconds": 120, "target_fps": 25},
             {"seconds": 120, "updates": 2},
