@@ -1,6 +1,83 @@
 # Camera Lab tracking benchmark
 
-See the [current tracker results](../../README.md#tracking-benchmarks) and [Shift 03 CSV](shift03.csv) for source-time replays on saved observations. IDF1 in the CSV is a fraction. Each row covers the entire shift. The cloud rows reuse the recorded detection and appearance inputs. The two local rows use the same OSNet features at 6 Hz. The release archives below contain separate recordings and frozen trajectories. Use the [live scorer](#score-an-existing-live-recording) to evaluate your own run.
+## Live Cloud Streaming
+
+The [live benchmark](../../README.md#tracking-benchmarks) used the continuous Shift 03 recording, the same calibration and four identical pre-encoded H.264 streams for both runs. Each stream carried two rows of 384 px camera tiles. One Small job processed each row of four or five cameras. Only the video was pre-encoded. The standard CLI encodes as it reads. Its publisher layout and local CPU demand can differ.
+
+We started each run after a 25-second check for at least 70% idle CPU and low network activity. The 768 px model processed both classes in the cloud. The CPU client projected floor contacts, associated detections and ran warehouse OSNet x1.0 on selected person crops. The event policy allowed two views and two crops per view per update. Both runs used worker stabilization and a forklift floor anchor weight of 0.75. Rerun recorded the live output headlessly.
+
+### What was available at the time?
+
+The main table aligns tracks to source frames. This table compares the most recently **emitted** track state with the scene at that instant. A worker can move while a response travels back from the cloud. That movement counts against wall-clock accuracy even when the source-frame match was correct.
+
+| Fusion | Wall-clock people IDF1 / switches | Wall-clock forklifts IDF1 / switches | Mean client CPU cores | OSNet embeddings |
+|---|---:|---:|---:|---:|
+| 3 Hz fixed | 49.02% / 51 | 35.42% / 5 | 0.42 | 1,082 |
+| 6 Hz async | 58.40% / 34 | 46.24% / 1 | 0.58 | 1,727 |
+
+Both scores sample the full shift at 6 Hz with a one-meter matching radius and a maximum hold of half a second. Source-time scoring includes the final response drain. The wall clock ends at 120 seconds. Both include inferred tracks and exclude the separate display forecast. Each configuration ran once on a single development shift.
+
+### Display forecast
+
+We also logged a separate [15 Hz forecast](../labtrack/forecast.py) as the videos played. It estimates velocity from recent observations and projects motion up to one second ahead. It never feeds positions back into tracking or Re-ID. We scored the most recent forecast available at each wall-clock tick, allowing at most 200 ms since emission. Forecasts can overshoot when someone turns or stops.
+
+| Fusion | Forecast people IDF1 / switches | Forecast forklifts IDF1 / switches |
+|---|---:|---:|
+| 3 Hz fixed | 81.66% / 51 | 80.90% / 6 |
+| 6 Hz async | 90.13% / 14 | 91.55% / 1 |
+
+### Delivery gaps
+
+The 3 Hz run had 18 empty windows, including a stretch of 14 near the end of the shift. The longest gap between consecutive outputs was 5.02 seconds. Host upload traffic spiked around the same time. The 6 Hz run had no empty windows. Neither client skipped windows to catch up. Average host CPU utilization during playback was 25.8% and 22.0%, respectively. The CPU figures in the table measure the client process alone.
+
+### Verify the live results
+
+[Per-camera counts and observation age](live.csv) cover all views. The [tracking archive](../../assets/shift03-live.zip) contains source-frame indices, emission times, predicted positions, IDs, inferred track flags, camera centers, input checksums and aggregate metrics. No private model ID or API key is required to score the saved outputs. From the repository root, use the Shift 03 reference labels from the public benchmark release.
+
+```bash
+mkdir -p run/live-results
+curl -fL https://github.com/Erol444/warehouse-digital-twin/releases/download/v3.0.0/labbenchmark.zip -o run/labbenchmark.zip
+uv run --frozen python -m zipfile -e assets/shift03-live.zip run/live-results
+for name in fixed3 async6; do
+  uv run --frozen python -m labbenchmark.score run/labbenchmark.zip \
+    --live "run/live-results/$name" --json "run/live-results/$name/rescored.json"
+  diff "run/live-results/$name/score.json" "run/live-results/$name/rescored.json"
+done
+```
+
+The scorer reports source-time results. For the wall clock, at each label timestamp take the last row with `wall_seconds` at or before that time. If no row was emitted in the preceding half second, use an empty prediction. Apply the same registration and matching rules. Apply a 200 ms cutoff for the separate `forecast.json` stream. Each folder includes all three sets of metrics in `metrics.json`.
+
+## Saved observation replays
+
+We replayed saved [Roboflow Cloud Streaming](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming) observations from the same two-minute simulated shift across 36 fisheye cameras. **RF-DETR Keypoint 768** detects people and forklifts in one pass. The client uses [warehouse OSNet x1.0](../../assets/README.md) for people and position and motion for forklifts. Projection, Re-ID and tracking run on CPU.
+
+Each row uses a separate cloud recording. The tracker receives the detections and event-based OSNet embeddings available at each recorded update, in order. FPS measures matched cloud results per camera. The Views column shows how many cameras contributed per scheduled update on average. Repeated layouts show how delivery varies.
+
+| Cloud jobs | Fusion target | FPS | Views | People IDF1 / switches | Forklifts IDF1 / switches |
+|---|---|---:|---:|---:|---:|
+| 8 Small | 3 Hz fixed | 5.98 | 35.7 | 95.40% / 4 | 99.25% / 0 |
+| 8 Small | 6 Hz async | 5.93 | 34.4 | 95.14% / 5 | 99.46% / 0 |
+| 8 Small | 6 Hz async | 5.16 | 27.4 | 87.98% / 29 | 87.89% / 6 |
+| 8 Small | 6 Hz fixed | 5.09 | 28.7 | 94.65% / 3 | 97.69% / 0 |
+| 8 Small | 6 Hz fixed | 4.02 | 20.6 | 80.25% / 22 | 89.22% / 1 |
+| 4 Medium | 6 Hz async | 3.89 | 21.8 | 93.15% / 10 | 98.74% / 0 |
+| 8 Medium | 6 Hz async | 5.84 | 32.2 | 89.20% / 18 | 99.17% / 0 |
+| 8 Medium | 6 Hz async | 5.57 | 26.8 | 64.18% / 73 | 49.88% / 12 |
+
+The benchmark used four pre-encoded streams with 384 px camera tiles. The four-job run processed a whole two-row grid per job. The standard four-session CLI layout uses a different grid. The CLI encodes video as it runs.
+
+### Local contact CNN
+
+This separate CPU replay uses Camera Lab's [contact CNN](../../assets/README.md), its original calibration and the same 6 Hz OSNet features at both tracker rates. Only the rate of incoming contact observations changes.
+
+| Tracker rate | People IDF1 / switches | Forklifts IDF1 / switches |
+|---|---:|---:|
+| 6 Hz | 91.19% / 19 | 96.69% / 0 |
+| 30 Hz | 90.40% / 48 | 96.73% / 0 |
+
+[Results (CSV)](shift03.csv) · [Scoring code](score.py) · [Score your own run](../../README.md#score-your-run)
+
+Both tables report **source-time replay** on Shift 03. The scorer samples the latest available track state at 720 timestamps, holds it for at most half a second and matches within one meter. Ground truth enters only during scoring. These scores include inferred tracks and exclude wall-clock latency. They describe a single development shift in one warehouse. Fresh live runs can select different Re-ID crops and receive different camera results.
 
 ## Reproduce the v5 live comparison
 
