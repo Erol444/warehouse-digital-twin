@@ -78,6 +78,15 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(body["maxFps"], 30)
         self.assertFalse(body.get("autoSize"))
 
+    def test_explicit_cell_for_registered_benchmark(self):
+        api = Cloud.__new__(Cloud)
+        api.inference_cap = 15
+        api.placement = {"src": "cell-1"}
+        api.call = Mock(side_effect=[{"job": {"id": "job"}}, {}])
+        with api.job("src", specification("test/1"), guard=Mock()):
+            self.assertEqual(api.call.call_args.args[2]["cell"], "cell-1")
+            self.assertEqual(api.call.call_args.args[2]["maxFps"], 15)
+
     def test_overpriced_job_is_cancelled(self):
         api = Cloud.__new__(Cloud)
         api.call = Mock(
@@ -210,6 +219,29 @@ class StreamingTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "rescaled"):
             separate({"image": {"width": TILE}, "predictions": []}, 2, ["F00"])
+
+    def test_fusion_counters_distinguish_missing_views(self):
+        from live import delivery_metrics
+
+        rows = [{"source_frames": {"F00": 0, "F01": 1}}, {"source_frames": {"F00": 2}}]
+        stats = delivery_metrics(rows, [100, 200], ["F00", "F01", "F02"], 2)
+        self.assertEqual(stats["fused_camera_fps"], {"F00": 1, "F01": 0.5, "F02": 0})
+        self.assertEqual(stats["mean_views_per_update"], 1.5)
+        self.assertEqual(stats["p95_update_ms"], 195)
+        self.assertIsNone(delivery_metrics([], [], [], 1)["p95_update_ms"])
+
+    def test_pose_queue_retains_full_wait_and_reports_evictions(self):
+        lane = Sender({"F00": None}, 2, cloud_pose=True)
+        lane.epoch = time.monotonic()
+        value = event("00000000")
+        value["outputs"]["predictions"]["image"] = {"width": SIDE, "height": SIDE}
+        for number in range(1, 51):
+            lane.recent[number] = {"F00": object()}
+            value["outputs"]["clock"]["predictions"][0]["data"] = f"{number:08}"
+            lane.accept(value)
+        self.assertEqual(lane.stats()["result_evictions"], 2)
+        self.assertEqual(lane.results[0][0], 2)
+        self.assertEqual(lane.results[-1][0], 49)
 
     def test_match_tag_once_and_ignore_missing_images(self):
         sender = Sender({"F00": None, "F02": None}, 1)

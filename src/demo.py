@@ -69,6 +69,43 @@ def arguments():
         help="Use hosted single-stage RF-DETR keypoints or RF-DETR + RF-Pose for floor contacts and overlays. Requires --model-id.",
     )
     p.add_argument(
+        "--forecast-hz",
+        type=int,
+        choices=(0, 15, 30),
+        default=0,
+        help="Publish separate present-time floor estimates in forecast.jsonl (default off).",
+    )
+    p.add_argument(
+        "--tracker-connector",
+        action="store_true",
+        help="Use local RTSP with MediaMTX and rfv-connector for a cloud tracker preview instead of WHIP.",
+    )
+    p.add_argument(
+        "--compact-pose",
+        action="store_true",
+        help="Return integer box corners and joint arrays for a single cloud pose model.",
+    )
+    p.add_argument(
+        "--cloud-tracker",
+        action="store_true",
+        help="Run ByteTrack in each pose branch and keep unmatched poses.",
+    )
+    p.add_argument(
+        "--forklift-model-id",
+        help="Use a second hosted keypoint model for forklifts on the same frames. The first supplies people. Requires --cloud-pose and individual camera tiles.",
+    )
+    p.add_argument(
+        "--stabilize-people",
+        action=argparse.BooleanOptionalAction,
+        help="Smooth worker positions and confirm sustained lower-confidence observations (on by default for live tracking).",
+    )
+    p.add_argument(
+        "--forklift-anchor-weight",
+        type=float,
+        default=0.27,
+        help="Weight the cloud forklift floor landmark from 0 to 1. The remaining weight uses the height-corrected box center.",
+    )
+    p.add_argument(
         "--pose-diameter",
         choices=(341, 384, 512, 640),
         type=int,
@@ -81,11 +118,29 @@ def arguments():
         help="Maximum wait after a cloud pose fusion window ends, in milliseconds (0-800).",
     )
     p.add_argument(
+        "--pose-grace-ms",
+        type=int,
+        help="Release a closed window as soon as every stream group has responded. "
+        "With at least four groups, wait this many ms for the last one. "
+        "Set equal to --pose-wait-ms to require all groups until the deadline. "
+        "Omit for the original fixed wait.",
+    )
+    p.add_argument(
+        "--async-fusion",
+        action="store_true",
+        help="Accept recent, unused camera results that missed a 6 Hz pose window.",
+    )
+    p.add_argument(
+        "--fusion-max-age-ms",
+        type=int,
+        help="Maximum source age for async fusion in ms (167–1000, default 333).",
+    )
+    p.add_argument(
         "--pose-window",
         type=int,
-        choices=(0, 5, 10, 15),
+        choices=(0, 2, 5, 10, 15),
         default=10,
-        help="Source frames per cloud pose fusion window at 30 FPS. Zero selects the low-delay synchronizer.",
+        help="Source frames per cloud pose fusion window at 30 FPS. Two targets 15 updates/s when predictions arrive fast enough. Zero selects the low-delay synchronizer.",
     )
     p.add_argument("--poses", choices=("all", "forklifts", "off"), default="all")
     p.add_argument(
@@ -135,8 +190,27 @@ def arguments():
     p.add_argument(
         "--sessions",
         type=int,
-        choices=(1, 2, 3, 4, 8),
-        help="Concurrent Cloud Streaming jobs. Defaults to eight for 36 cameras, up to four otherwise.",
+        choices=(1, 2, 3, 4, 8, 18, 36),
+        help="Concurrent Cloud Streaming jobs. Defaults to eight for 36 cameras, up to four otherwise. 18 and 36 require mediamtx and rfv-connector on PATH for live runs.",
+    )
+    p.add_argument(
+        "--inference-cap",
+        type=int,
+        choices=range(1, 31),
+        default=30,
+        metavar="FPS",
+        help="Cloud FPS limit per job for bounded runs, cloud tracking or compact pose. Video sources still publish at 30 FPS.",
+    )
+    p.add_argument(
+        "--stream-cells",
+        nargs=4,
+        metavar="CELL",
+        help="Optional processing cell for each of the four registered publishers, in order. Use only cells allowed by your workspace.",
+    )
+    p.add_argument(
+        "--bounded-stream",
+        action="store_true",
+        help="Use metered non-recovering deployments instead of previews for 18 or 36 jobs. Allows up to 1350 s of startup and 120 s of measurement with independent cleanup.",
     )
     p.add_argument(
         "--reid-per-view",
@@ -158,10 +232,32 @@ def arguments():
         p.error(
             "--publisher-check only supports the demo recordings without deployment or reconstruction"
         )
+    if args.async_fusion and (
+        not args.cloud_pose or args.pose_window != 5 or args.pose_grace_ms is not None
+    ):
+        p.error(
+            "--async-fusion requires --cloud-pose --pose-window 5 without --pose-grace-ms"
+        )
+    if args.fusion_max_age_ms is None:
+        args.fusion_max_age_ms = 333
+    elif not args.async_fusion or not 167 <= args.fusion_max_age_ms <= 1000:
+        p.error(
+            "--fusion-max-age-ms requires --async-fusion and a value from 167 to 1000"
+        )
     if not 0 <= args.pose_wait_ms <= 800:
         p.error("--pose-wait-ms must be between 0 and 800")
+    if args.pose_grace_ms is not None and not (
+        args.cloud_pose
+        and args.pose_window
+        and 0 <= args.pose_grace_ms <= args.pose_wait_ms
+    ):
+        p.error(
+            "--pose-grace-ms requires windowed cloud pose and 0 <= grace <= --pose-wait-ms"
+        )
     if args.pose_wait_ms != 800 and not (args.cloud_pose and args.pose_window):
         p.error("--pose-wait-ms requires --cloud-pose and a positive --pose-window")
+    if args.sessions in (18, 36) and not args.cloud_pose:
+        p.error("18 and 36 sessions require --cloud-pose and all 36 cameras")
     if args.pose_diameter is not None:
         if not args.cloud_pose or (
             args.sessions != 4
@@ -171,6 +267,34 @@ def arguments():
             p.error(
                 "--pose-diameter requires --cloud-pose and --sessions 4 (or 3 at 512, 8 at 384)"
             )
+    if not 0 <= args.forklift_anchor_weight <= 1 or (
+        not args.cloud_pose and args.forklift_anchor_weight != 0.27
+    ):
+        p.error("--forklift-anchor-weight must be in [0, 1] and requires --cloud-pose")
+    if args.forklift_model_id and (
+        not args.cloud_pose
+        or args.pose_diameter
+        or args.forklift_model_id == args.model_id
+    ):
+        p.error(
+            "--forklift-model-id requires --cloud-pose, a distinct model, and no --pose-diameter"
+        )
+    if args.forecast_hz and (not args.live or args.publisher_check):
+        p.error("--forecast-hz requires live tracking")
+    if args.compact_pose and (
+        not args.cloud_pose or args.pose_diameter or args.forklift_model_id
+    ):
+        p.error(
+            "--compact-pose requires --cloud-pose with one model and separate camera tiles"
+        )
+    if args.tracker_connector and not args.cloud_tracker:
+        p.error("--tracker-connector requires --cloud-tracker")
+    if args.cloud_tracker and (
+        not args.cloud_pose or args.pose_diameter or args.forklift_model_id
+    ):
+        p.error(
+            "--cloud-tracker requires --cloud-pose with one model and separate camera tiles"
+        )
     if args.cloud_pose:
         if (
             not args.live
@@ -179,6 +303,10 @@ def arguments():
         ):
             p.error("--cloud-pose requires live --model-id and no local detector")
         args.detector = "rfdetr"
+    if args.stabilize_people is None:
+        args.stabilize_people = args.live
+    elif not args.live:
+        p.error("--[no-]stabilize-people requires live tracking")
     if args.detector is None:
         args.detector = "split_hybrid" if args.live else "rfdetr"
     if not args.live and args.detector == "split_hybrid":
@@ -203,6 +331,22 @@ def arguments():
         p.error("--reid-batch must be positive")
     if args.seconds is None:
         args.seconds = 10 if args.publisher_check else (120 if args.live else 6)
+    if args.inference_cap != 30 and not (
+        args.bounded_stream or args.cloud_tracker or args.compact_pose
+    ):
+        p.error(
+            "--inference-cap requires --bounded-stream, --compact-pose or --cloud-tracker"
+        )
+    if args.stream_cells and not args.bounded_stream:
+        p.error("--stream-cells requires --bounded-stream")
+    if args.bounded_stream and (
+        args.sessions not in (18, 36)
+        or args.publisher_check
+        or not 1 <= args.seconds <= 120
+    ):
+        p.error(
+            "--bounded-stream requires a live 18 or 36 session run of 1 to 120 seconds"
+        )
     if args.start is None:
         args.start = 0 if args.live else 14
     if args.hz is None:

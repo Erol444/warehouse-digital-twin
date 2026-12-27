@@ -2,15 +2,49 @@
 
 ![Warehouse digital twin flanked by six synchronized fisheye views with worker and forklift keypoints](assets/warehouse.gif)
 
-Follow people and forklifts across overhead fisheyes as the video arrives. The demo streams the [two-minute warehouse shift](https://huggingface.co/datasets/erik-kokalj/warehouse-fisheye-360) at playback speed or takes calibrated **RTSP / RTSPS** feeds. [Roboflow Cloud Streaming](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming) runs RF-DETR. The local client fuses observations, matches identities with OSNet and updates [Rerun](https://rerun.io/) during inference.
+Follow people and forklifts across overhead fisheyes as the video arrives. The demo streams the [two-minute warehouse shift](https://huggingface.co/datasets/erik-kokalj/warehouse-fisheye-360) at playback speed or takes calibrated **RTSP / RTSPS** feeds. [Roboflow Cloud Streaming](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming) runs RF-DETR. The local client fuses observations, matches people with OSNet and updates [Rerun](https://rerun.io/) during inference.
 
 The GIF shows the original Camera Lab visualization of the simulated warehouse. The live client uses Rerun. An operator can inspect the whole floor, six annotated camera panes and the same track ID in overlapping views.
 
-[Tracking benchmarks](src/labbenchmark/) · [Camera setup](src/labinputs/) · [Single-stage keypoints](#single-stage-cloud-keypoints) · [Local pose models](src/pose/) · [Detector weights](https://github.com/Erol444/warehouse-digital-twin/releases/tag/v2.0.0) · [Tracking data](https://github.com/Erol444/warehouse-digital-twin/releases/tag/v3.0.0)
+[Tracking benchmarks](#tracking-benchmarks) · [Camera setup](src/labinputs/) · [Single-stage keypoints](#single-stage-cloud-keypoints) · [Local pose models](src/pose/) · [Detector weights](https://github.com/Erol444/warehouse-digital-twin/releases/tag/v2.0.0) · [Tracking data](https://github.com/Erol444/warehouse-digital-twin/releases/tag/v3.0.0)
+
+## Tracking benchmarks
+
+We replayed saved [Roboflow Cloud Streaming](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming) observations from the same two-minute simulated shift across 36 fisheye cameras. **RF-DETR Keypoint 768** detects people and forklifts in one pass. The client uses [warehouse OSNet x1.0](assets/README.md) for people and position and motion for forklifts. Projection, Re-ID and tracking run on CPU.
+
+Each row uses a separate cloud recording. The tracker receives the detections and event-based OSNet embeddings available at each recorded update, in order. FPS measures matched cloud results per camera. The Views column shows how many cameras contributed per scheduled update on average. Repeated layouts show how delivery varies.
+
+| Cloud jobs | Fusion target | FPS | Views | People IDF1 / switches | Forklifts IDF1 / switches |
+|---|---|---:|---:|---:|---:|
+| 8 Small | 3 Hz fixed | 5.98 | 35.7 | 95.40% / 4 | 99.25% / 0 |
+| 8 Small | 6 Hz async | 5.93 | 34.4 | 95.14% / 5 | 99.46% / 0 |
+| 8 Small | 6 Hz async | 5.16 | 27.4 | 87.98% / 29 | 87.89% / 6 |
+| 8 Small | 6 Hz fixed | 5.09 | 28.7 | 94.65% / 3 | 97.69% / 0 |
+| 8 Small | 6 Hz fixed | 4.02 | 20.6 | 80.25% / 22 | 89.22% / 1 |
+| 4 Medium | 6 Hz async | 3.89 | 21.8 | 93.15% / 10 | 98.74% / 0 |
+| 8 Medium | 6 Hz async | 5.84 | 32.2 | 89.20% / 18 | 99.17% / 0 |
+| 8 Medium | 6 Hz async | 5.57 | 26.8 | 64.18% / 73 | 49.88% / 12 |
+
+Start with [3 Hz fixed windows](#run-with-a-hosted-keypoint-model) for broad coverage or [6 Hz async fusion](#asynchronous-fusion-at-6-hz) for more frequent updates. Check the number of contributing views when choosing a rate. A fast tracker can still miss a worker if their cameras reply late.
+
+The benchmark used four pre-encoded streams with 384 px camera tiles. The four-job run processed a whole two-row grid per job. The standard four-session CLI layout uses a different grid. The CLI encodes video as it runs.
+
+### Local contact CNN
+
+This separate CPU replay uses Camera Lab's [contact CNN](assets/README.md), its original calibration and the same 6 Hz OSNet features at both tracker rates. Only the rate of incoming contact observations changes.
+
+| Tracker rate | People IDF1 / switches | Forklifts IDF1 / switches |
+|---|---:|---:|
+| 6 Hz | 91.19% / 19 | 96.69% / 0 |
+| 30 Hz | 90.40% / 48 | 96.73% / 0 |
+
+[Results (CSV)](src/labbenchmark/shift03.csv) · [Scoring code](src/labbenchmark/score.py) · [Score your own run](#score-your-run)
+
+Both tables report **source-time replay** on Shift 03. The scorer samples the latest available track state at 720 timestamps, holds it for at most half a second and matches within one meter. Ground truth enters only during scoring. These scores include inferred tracks and exclude wall-clock latency. They describe a single development shift in one warehouse. Fresh live runs can select different Re-ID crops and receive different camera results.
 
 ## Single-stage cloud keypoints
 
-[**v5.0.0**](https://github.com/Erol444/warehouse-digital-twin/releases/tag/v5.0.0) · [Benchmark data](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/live-keypoints.zip) · [Reproduce the scores](src/labbenchmark/#reproduce-the-v5-live-comparison) · [Try one frame on CPU](training/) · [SHA-256](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/SHA256SUMS)
+[**v5.0.0**](https://github.com/Erol444/warehouse-digital-twin/releases/tag/v5.0.0) · [Try one frame on CPU](training/) · [SHA-256](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/SHA256SUMS)
 
 A single RF-DETR Keypoint model detects people and forklifts and predicts their landmarks in Roboflow Cloud Streaming. Locally, the CPU projects ankle midpoints and forklift floor anchors onto the warehouse floor, fuses tracks and runs OSNet for people. Forklifts use position and motion. No local detector, contact CNN or pose model runs in this mode.
 
@@ -18,22 +52,6 @@ A single RF-DETR Keypoint model detects people and forklifts and predicts their 
 |---|---:|---|---|
 | 576 × 576 | 18 | [Download ONNX](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-576-onnx.zip) | [Download checkpoint](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-576-torch.zip) |
 | 768 × 768 | 40 | [Download ONNX](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-768-onnx.zip) | [Download checkpoint](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-768-torch.zip) |
-
-### Live results on 36 cameras
-
-Each run used the same 120 seconds of simulated Shift 03 at playback speed. Four publishers sent nine cameras each to eight Small jobs. Each job processed four or five views. The cameras were tiled at 384 px before the model resized each view. The 768 model therefore saw the same source detail as the 576 model.
-
-| Cloud model | Sent FPS | Matched FPS | Delay | CPU cores | People IDF1 / switches | Forklifts IDF1 / switches |
-|---|---:|---:|---:|---:|---:|---:|
-| RF-DETR Small + RF-Pose Small | 29.93 | 3.69 | 878 ms | 4.94 | 78.61% / 17 | **98.59% / 0** |
-| RF-DETR Keypoint 576 | 29.99 | 6.29 | 884 ms | 4.72 | 90.01% / 15 | 91.48% / 2 |
-| RF-DETR Keypoint 768 | 29.99 | 6.53 | 889 ms | 5.04 | **94.56% / 3** | 91.08% / 1 |
-
-**The 768 model kept worker IDs most consistently.** For forklift tracking, the two-stage model still led. The 768 run matched 28,194 camera frames across all 36 feeds, ranging from 4.52 to 9.07 FPS per camera. Its 360 tracker updates covered the full shift. Two of 720 scoring ticks had no state at startup.
-
-FPS is the mean per camera. Matched FPS counts cloud responses tied to source frames, including empty results. The tracker used ten-frame windows with up to 800 ms of waiting, about three updates per second. Delay is the median time from the newest contributing frame to the tracker update. CPU use is the average number of logical cores on a 16-core M4 Max, including video publishing and Rerun recording with the viewer closed. Only scoring used ground truth after the shift. These are single runs with variable cloud throughput.
-
-[Download the 768 run in Rerun](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-768-live.rrd) (491 MiB). After installing the dependencies below, open it with `uv run --frozen rerun /path/to/warehouse-768-live.rrd`. Playback and scoring need no API key.
 
 ### Run with a hosted keypoint model
 
@@ -49,9 +67,35 @@ The following command starts eight **metered** previews. Remove `--no-viewer` to
 
 ```bash
 uv run --frozen warehouse --cloud-pose --model-id "${POSE_MODEL_ID:?Set POSE_MODEL_ID}" \
-  --live-backend cpu --reid-policy events --gpu small --sessions 8 \
+  --compact-pose --sessions 8 --gpu small --inference-cap 6 \
+  --live-backend cpu --reid-policy events --reid-batch 2 --reid-per-view 2 \
+  --forklift-anchor-weight 0.75 --forecast-hz 15 \
   --seconds 120 --pose-window 10 --pose-wait-ms 800 --no-viewer
 ```
+
+Each ten-frame window selects the latest available observation per camera. The tracker waits up to 800 ms for replies. The optional 15 Hz forecast is a separate display feed. The benchmark scores the tracker output.
+
+### Worker tracking
+
+[Worker stabilization](src/labtrack/) is on by default for live tracking. The tracker blends each floor contact with a short motion prediction. It accepts lower-confidence evidence when observations persist for at least 450 ms. Smoothing stops after a half-second gap and skips forklifts and linked drivers. Use `--no-stabilize-people` to disable it.
+
+OSNet weights and the Re-ID policy are independent of this setting. With `--reid-policy events`, the client prioritizes ambiguous matches, new people, reacquisition and periodic refreshes. Track positions can affect which crops it selects.
+
+### Asynchronous fusion at 6 Hz
+
+When one camera replies late, the global tracker can use its newest unused observation on the next update. Enable this for the single-stage keypoint model with the following command. Set `POSE_MODEL_ID` to your hosted model ID and `ROBOFLOW_API_KEY` in the environment. This starts eight metered Small previews. For a local publisher check first, replace `--forecast-hz 15` with `--publisher-check` and use `--seconds 10`.
+
+```bash
+uv run --frozen warehouse --cloud-pose --model-id "${POSE_MODEL_ID:?Set POSE_MODEL_ID}" \
+  --compact-pose --sessions 8 --gpu small --inference-cap 6 --seconds 120 \
+  --live-backend cpu --reid-policy events --reid-batch 2 --reid-per-view 2 \
+  --forklift-anchor-weight 0.75 --pose-window 5 --pose-wait-ms 800 \
+  --async-fusion --fusion-max-age-ms 333 --forecast-hz 15 --no-viewer
+```
+
+The client releases five-frame windows on a fixed timer. It needs at least one fresh camera to advance. The age limit applies to source timestamps relative to the last frame of the window, separately from the network wait. Each camera frame contributes at most once. For a late contact with a clear match, the tracker projects its position forward using the confirmed track’s velocity. To compare with fixed windows, omit both `--async-fusion` and `--fusion-max-age-ms`. Leave `--pose-grace-ms` unset in asynchronous mode.
+
+`run/live.jsonl` lists late cameras, original frame numbers and `bridged_ids`. These last IDs are temporary estimates during short gaps. They are flagged as inferred, expire at the age limit and never feed back into association, Re-ID or the separate display forecast. Inspect `async_stats` in `run/live-stats.json` for accepted, late, superseded, expired and duplicate camera observations.
 
 ## Run the recorded warehouse live
 
@@ -97,8 +141,6 @@ This is the camera selection and inference configuration used for the native Rer
 uv run --frozen warehouse --cameras F19 F35 F15 --seconds 18 --start 12 --gpu small --detector rfdetr --poses forklifts
 ```
 
-On the test Mac we matched 29.94 predictions per second per camera and updated global tracks 29.50 times per second. The exported six-second clip had 22.5 distinct map updates per second on average. The labels on people use global track IDs. This mode skips human skeleton fitting to keep up.
-
 ## Switch to CCTV or UniFi Protect
 
 Use raw circular overhead fisheye feeds. Copy [site.example.json](src/labinputs/site.example.json) outside the repo and supply the actual resolution, intrinsics, distortion, camera centers and either a floor homography or measured floor correspondences. [Camera setup](src/labinputs/) includes a local connection check. Put URLs in environment variables named in the file.
@@ -137,8 +179,6 @@ The full demo uses eight concurrent jobs on four publishers. Each publisher send
 uv run --frozen warehouse --sessions 8 --gpu small --seconds 120
 ```
 
-[Cloud Streaming](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming) uses one source per job in this demo. This layout groups views before publishing. It doesn't require a separate publisher per physical camera. It changes the detector input resolution, so the comparison with four jobs is not an isolated GPU benchmark. Eight Small jobs cost 0.8 credits/hour at standard rates. Eight Large jobs (`--gpu large`) cost 3.2 credits/hour. Our eight-Large test timed out after only three jobs returned results in the 135-second startup window. All jobs were cancelled. Allocation depends on service capacity.
-
 ### Two-stage cloud keypoints for people and forklifts
 
 [Download both ONNX models](https://github.com/Erol444/warehouse-digital-twin/releases/download/v4.0.0/warehouse-fisheye-pose-onnx.zip) · [PyTorch checkpoints](https://github.com/Erol444/warehouse-digital-twin/releases/download/v4.0.0/warehouse-fisheye-pose-torch.zip) · [Run on one image](training/#two-stage-fisheye-keypoints) · [Live benchmark data](https://github.com/Erol444/warehouse-digital-twin/releases/download/v4.0.0/live-fisheye-pose.zip)
@@ -153,107 +193,87 @@ uv run --frozen warehouse --cloud-pose --model-id "${POSE_MODEL_ID:?Set POSE_MOD
 
 RF-DETR Small detects people and forklifts. RF-Pose Small predicts their joints in the same workflow. Each job receives four or five views. The client restores keypoints to native camera coordinates, projects the forklift floor anchor and person ankle midpoint to the floor, and applies Camera Lab tracking with local OSNet. This mode disables local contact and pose inference. The tracker still combines contact evidence with its height prior.
 
-| Live Shift 03, eight Small jobs | Matched FPS per camera | Mean views per update | Updates/s | Median delay | People IDF1 / switches | Forklifts IDF1 / switches |
-|---|---:|---:|---:|---:|---:|---:|
-| Low delay, `--pose-window 0` | 2.95 | 4.7 | 8.10 | 493 ms | 17.63% / 60 | 46.23% / 5 |
-| Buffered, `--pose-window 10` (cloud pose default) | 3.40 | 32.4 | 3.00 | 862 ms | 78.68% / 21 | 98.16% / 0 |
+### Use a separate forklift keypoint model
 
-Both wall-clock runs covered the same 120 seconds of simulated footage on 36 cameras. Input video runs at 30 FPS. The buffered run matched 14,681 of 129,600 possible camera frames. Individual views ranged from 2.23 to 4.65 FPS. Each 384 px tile is resized for the detector. Drivers were especially hard to see. Only 682 of 4,320 driver observations matched in the buffered run. The main demo retains the faster Nano hybrid default.
-
-The buffered mode takes the newest available observation per camera in each ten-frame interval, waiting up to 800 ms after the interval ends. Late results expire. The tracker never rewinds. Delay is measured from the newest contributing source frame. The two runs had different service speeds, so the comparison includes both synchronization and throughput changes. The [same scorer](src/labbenchmark/#score-an-existing-live-recording) evaluates the saved source-time tracks at 6 Hz. To reproduce scores, unzip the benchmark data and supply `--live sync8` or `--live small8` to that scorer.
-
-### Two-stage CPU client experiments
-
-This opt-in path runs RF-DETR Small and RF-Pose Small in Cloud Streaming. The client uses CPU ONNX Runtime for person Re-ID. It also handles video transport, projection, association and Rerun recording. It loads no local contact CNN or pose model. For this test the Rerun viewer stayed closed. Run the preparation steps first and use a workspace that can access the hosted two-stage model.
+Set `POSE_MODEL_ID` to your hosted person model and `FORKLIFT_MODEL_ID` to a different hosted keypoint model. The following **metered** command runs both models on each individual tile in the same Cloud Streaming job. The client keeps people from the first model and forklifts from the second. Each pair shares one source timestamp. Both models still process the entire tile, so this costs additional inference time. Omit `--pose-diameter` in this mode.
 
 ```bash
 uv run --frozen warehouse --cloud-pose --model-id "${POSE_MODEL_ID:?Set POSE_MODEL_ID}" \
-  --live-backend cpu --reid-policy events --no-viewer --seconds 120 \
-  --sessions 4 --gpu small --pose-diameter 341 --pose-window 10 --pose-wait-ms 800
+  --forklift-model-id "${FORKLIFT_MODEL_ID:?Set FORKLIFT_MODEL_ID}" \
+  --live-backend cpu --reid-policy events --gpu small --sessions 8 \
+  --seconds 120 --pose-window 10 --pose-wait-ms 800 --no-viewer
 ```
 
-This command starts metered previews. At standard rates the four Small jobs use 0.4 credits/hour. The 36 input videos are packed into four streams with nine circular views each. Each 1344 px composite goes through the fixed 1024 px detector as one image, so a camera occupies about 341 detector pixels. The pose head processes object crops. No tenant-controlled GPU tensor batch size is assumed. The 384 setting packs four or five cameras per detector image. The 512 setting packs up to four. The 640 setting pads individual views. Omit `--pose-diameter` to run each camera separately through the detector after slicing. None of these settings replaces the model or changes its 1024 px detector tensor size.
+### Increase the tracker rate or allocate more jobs
 
-`--reid-policy events` schedules a representative crop for new, ambiguous or returning people, with a five-second refresh for established paths. The four-camera and four-crop limits still apply. The default `periodic` setting rotates cameras. Forklifts rely on position and motion. `--pose-window` sets the interval in source frames and `--pose-wait-ms` sets how long the client waits after it closes. Each additional camera group arriving too late is dropped from fusion.
+- `--forklift-anchor-weight 0.75` gives the predicted floor landmark 75% weight and the height-corrected box center 25%. The CLI default is 0.27.
+- `--pose-window 2` targets 15 updates per second on 30 FPS feeds. An empty interval gets no update. This does not speed up inference. Check the contributing views and delays before reducing the wait.
+- Experimental layouts for 36 feeds use `--sessions 18` for two tiles per job or `--sessions 36` for one. Each requires `--cloud-pose`. Four publishers still send all cameras. These settings request many more paid jobs and require available capacity. Start with a free local check such as `uv run --frozen warehouse --publisher-check --cloud-pose --sessions 18 --seconds 10`.
 
-Each row is a separate 120-second Shift 03 live run. FPS measures matched cloud responses per camera. Global Hz counts tracker updates. CPU counts average logical core equivalents for the whole client process on a 16-core M4 Max. Accuracy cells report IDF1 and ID switches. Input detail, service throughput and synchronization differ across runs.
+### Compare 15 Hz layouts
 
-| Small jobs | Effective diameter | Window / wait | FPS | Global Hz | Delay | CPU cores | People | Forklifts |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| 8 | individual | 10 / 800 ms | 2.96 | 2.98 | 884 ms | 4.86 | 76.78% / 17 | 96.34% / 0 |
-| 4 | 341 | 10 / 800 ms | 6.89 | 3.0 | 867 ms | 4.72 | 74.1% / 26 | 98.64% / 0 |
-| 4 | 512 | 10 / 800 ms | 2.58 | 2.96 | 917 ms | 4.37 | 49.53% / 42 | 58.52% / 8 |
-| 4 | 384 | 10 / 800 ms | 4.64 | 3.0 | 889 ms | 5.07 | 69.74% / 24 | 94.32% / 0 |
-| 4 | 640 | 10 / 800 ms | 1.88 | 2.92 | 951 ms | 4.74 | 41.44% / 45 | 59.82% / 9 |
-| 4 | 341 | 5 / 450 ms | 5.7 | 5.95 | 520 ms | 4.78 | 70.02% / 24 | 91.43% / 0 |
-| 8 | 384 | 5 / 500 ms | 8.33 | 6.0 | 555 ms | 4.71 | 73.45% / 18 | 93.79% / 1 |
+The temporary WHIP endpoint returned HTTP 409 on the third job for a single source. For 18 and 36 jobs, the client instead publishes four local H.264 grids to a loopback-only RTSP server. The Roboflow connector forwards these grids, and each job selects one or two cameras. No router port forwarding is required.
 
-The four-job 341 px run with the longer wait matched only 36 of 4,320 driver observations. Include seated drivers in your site tests before choosing a layout. None of these results demonstrates 15 FPS per camera with full cloud keypoints.
+Install [MediaMTX](https://mediamtx.org/docs/kickoff/install) and the [Roboflow connector](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming/install-a-connector). Put both executables on PATH. Keep the connector’s bundled FFmpeg alongside it. The benchmark used MediaMTX 1.19.2 and rfv-connector 0.11.0 on macOS. The default eight-job run needs neither binary.
 
-### Dense stream comparison
+```bash
+export PATH="$HOME/.rfv-connector:$PATH"
+command -v mediamtx
+command -v rfv-connector
+```
 
-These additional full Shift 03 runs used one composite stream per job on the same Mac. FPS counts tagged results matched to source frames. Tracking updates run at a different rate. Each accuracy cell gives IDF1 / ID switches. Credits assume 240 hours, excluding warm-up.
+The command starts its own connector with thumbnails, LAN discovery and the browser UI disabled. It saves its identity in `run/connector/`. Leave that directory in place between runs. After the previews stop, the registrations can remain offline. Remove the benchmark connector from Roboflow Streams when you no longer need it. By default these two layouts request previews with a 460-second warmup limit. An unwatched preview can expire after ten minutes including startup. Our 18-job preview reached 17 ready workers before expiry.
 
-| Mode | Jobs | Credits | FPS per camera | Global Hz | Median delay | People | Forklifts |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Split hybrid | 2 Small | 48 | 20.60 | 4.72 | 523 ms | 83.94% / 153 | 93.21% / 0 |
-| Split hybrid | 3 Small | 72 | 20.31 | 4.20 | 595 ms | 83.12% / 161 | 90.56% / 0 |
-| Split hybrid | 4 Small, repeat | 96 | 21.53 | 4.28 | 543 ms | 84.52% / 115 | 91.48% / 1 |
-| Split hybrid | 2 Medium | 96 | 17.15 | 4.92 | 531 ms | 82.55% / 57 | 93.80% / 0 |
-| Split hybrid | 3 Medium | 144 | 19.25 | 4.82 | 528 ms | 85.60% / 78 | 91.92% / 0 |
-| Cloud pose | 3 Small | 72 | 1.46 | 1.88 | 1,017 ms | 48.70% / 78 | 59.55% / 12 |
-| Cloud pose | 3 Medium | 144 | 1.11 | 0.91 | 1,113 ms | 8.72% / 107 | 17.12% / 33 |
+The command below opts into **metered deployments** with `--bounded-stream`. This uses the deployment API with recovery disabled and cancels each job on exit. It allows up to 1,350 seconds for startup and 120 seconds for the live test. Each failed subscription may be replaced up to four times before the clock starts. A separate process stops known jobs if the parent exits or stalls. If the machine loses connectivity or a job creation response is lost, check Roboflow Streams for remaining jobs. The time limit is enforced on the client. At standard rates either layout costs 3.6 credits/hour while all jobs run. Budget for startup, replacements and teardown in addition to the 0.12 credits for the measurement itself.
 
-Two Small is the least expensive option tested. Stationary workers accounted for 128 of its 153 person switches. Three Medium came closest to the original eight Small run on person IDF1. The repeated four Small result shows how service throughput and local load can vary. Tile size changes with session count.
+Use the same hosted 768 keypoint model for both runs. Run one configuration at a time and preserve the outputs before switching. Use `--sessions 36 --gpu small` for one feed per job or replace those flags with `--sessions 18 --gpu medium` for two.
 
-Both cloud pose runs kept the ten-frame window. On three Medium jobs each update included only 12 cameras and 398 of 720 scoring ticks had no recent track update. All 36 cameras returned results, but only 24 contributed before the fusion deadline. The Small and Medium rankings come from individual runs. They do not establish a throughput advantage for a GPU size.
+```bash
+uv run --frozen warehouse --cloud-pose --model-id "${POSE_MODEL_ID:?Set POSE_MODEL_ID}" \
+  --sessions 36 --gpu small --bounded-stream --seconds 120 --no-viewer --live-backend cpu \
+  --forklift-anchor-weight 0.75 --reid-policy events --reid-batch 2 --reid-per-view 2 \
+  --pose-window 2 --pose-wait-ms 500 --inference-cap 15
+```
 
-### Measured live performance
+By default Roboflow chooses compute placement. If a location runs out of capacity, you can pass `--stream-cells "$CELL_A" "$CELL_A" "$CELL_B" "$CELL_B"` with two processing locations allowed for these sources. This assigns two of the four publishers to each location. The 36-job split is 20 + 16. The 18-job split is 10 + 8. Confirm capacity before drawing conclusions about throughput.
 
-Each row is a separate wall-clock run of the entire two-minute Shift 03 on an M4 Max. All 36 cameras returned detections or empty prediction lists with verified frame indices. The detector, fusion and Rerun run at different rates. The results below use the recorded feeds, the default six pose panes and the headless Rerun recorder.
+Use `--inference-cap 15` to limit cloud processing to at most 15 FPS per job. The default is 30. The source video still runs at 30 FPS. These settings give each pair of source frames 500 ms after its window closes to receive results. Re-ID uses at most two views and two people per view on each update. When CPU processing falls behind, the 15 Hz mode skips rendering first. If three or more additional windows are due, it drops stale windows and keeps the latest two due windows. A camera can still miss a deadline even when its average frame rate looks good.
 
-| Configuration | Mean matched FPS per camera | Global updates/s | Rerun updates/s | Median delay to global update | People IDF1 / switches | Forklifts IDF1 / switches |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eight Small, split hybrid, CPU contacts and Core ML OSNet | 21.05 | 3.24 | 1.72 | 660 ms | 85.70% / 50 | 91.50% / 0 |
-| Four Small, split hybrid, CPU contacts and Core ML OSNet | 17.39 | 2.92 | 1.47 | 740 ms | 82.71% / 87 | 91.50% / 0 |
-| Four Small, split hybrid, CPU | 13.86 | 2.03 | 1.26 | 929 ms | 78.14% / 57 | 87.00% / 0 |
-| Four Medium, split hybrid, CPU | 10.94 | 1.84 | 1.31 | 906 ms | 64.44% / 97 | 82.70% / 1 |
-| Four Small, split hybrid, Core ML for both local models | 17.30 | 2.41 | 1.77 | 474 ms | 51.37% / 107 | 42.81% / 6 |
-| Four Small, RF-DETR Nano boxes alone, Core ML OSNet | 18.60 | 10.97 | 2.61 | 402 ms | 57.72% / 209 | 88.45% / 6 |
+Inspect `run/live-stats.json`. Each stream records matched results, response gaps and queue evictions. `fused_camera_fps` counts the observations used by the tracker per camera. `updates_per_second` measures the shared tracker rate. `skipped_windows` counts intervals dropped to catch up. The median and p95 update delays measure time from the newest contributing source frame through association. Rendering happens separately.
 
-These runs fell short of sustained 30 FPS per camera. Network, host contention, missing camera groups and tracker cadence all affect these numbers. The fully accelerated run suffered long stalls in the second half. One Medium job matched only 5.62 FPS. In separate 20-second trials, Small, Medium and Large averaged 16.60, 20.91 and 21.41 matched FPS per camera respectively. Larger GPUs did little to improve local fusion. Check your own network before sizing a deployment.
+### Optional per-camera tracking and motion prediction
 
-The eight-job run also includes parallel camera JPEG encoding. Its results are available in [eight-small.zip](https://github.com/Erol444/warehouse-digital-twin/releases/download/v3.0.0/eight-small.zip). The [live scoring guide](src/labbenchmark/#score-an-existing-live-recording) uses 6 Hz reference ticks and holds the last observation for up to half a second. Longer gaps count as misses. Download [live-benchmark.zip](https://github.com/Erol444/warehouse-digital-twin/releases/download/v3.0.0/live-benchmark.zip) for the reported runs. Run `--live-backend cpu` to keep both local models on CPU, `auto` to accelerate OSNet on Apple Silicon, or `coreml` to try accelerating both. Unavailable providers fall back to CPU. The reference benchmark always uses CPU for local model execution.
+Use `--cloud-tracker` to run [ByteTrack](https://github.com/roboflow/inference/tree/main/workflows/roboflow_workflows/core_steps/trackers/bytetrack) in Cloud Streaming. Small previews use WHIP by default. For the RTSP pilot below, install the connector tools above. Start with two views on one Medium job. The following example starts a **metered preview**.
 
-A separate 12-second loopback test used two concurrent RTSP and RTSPS feeds carrying the same demo camera on two Small jobs. It reached 29.88 matched FPS per camera and 29.83 global updates/s. This verifies the transport on a local server. Physical UniFi hardware and independent camera clocks still need site validation.
+```bash
+uv run --frozen warehouse --cloud-pose --model-id "${POSE_MODEL_ID:?Set POSE_MODEL_ID}" \
+  --cameras F35 F19 --sessions 1 --gpu medium --start 50 --seconds 25 \
+  --cloud-tracker --tracker-connector --live-backend cpu --reid-policy events --forklift-anchor-weight 0.75 \
+  --pose-window 10 --pose-wait-ms 800 --forecast-hz 15 --no-viewer
+```
+
+Each camera gets a fixed crop, a keypoint model step and a separate tracker. The workflow returns raw poses and tracked poses. The client matches them by detection ID within one view and frame. This preserves unconfirmed detections at the cost of larger responses. Keep this experimental option off for packed fisheye inputs and dual models. Static branches can cost more than one batched model step.
+
+Add `--compact-pose` to return box corners, scores, classes and joint coordinates once per detection. This works with or without `--cloud-tracker` on a single cloud keypoint model with separate tiles. The batched detector uses one set of output columns. With ByteTrack, each camera returns its own columns plus tracked rectangles and IDs. A unique rectangle match within one camera frame attaches a local ID. Duplicate rectangles keep their raw pose without an ID. The Workflow rounds corners to integers. Use the full response for subpixel boxes or exact detection-ID joins. Do not use the compact outputs if downstream code needs joint confidences.
+
+In `run/live.jsonl`, `camera_tracks` links a camera-local ID to a confirmed global ID when available. Local matches can break ties for up to half a second. Geometry still gates every association. The CPU host projects contacts, merges overlapping observations and runs OSNet for people. Tracker IDs are only meaningful within their camera and tracker session.
+
+Use `--forecast-hz 15` independently with the standard eight-job configuration to write `run/forecast.jsonl`. The display feed fits velocity to up to 650 ms of past floor positions, projects for up to one second and expires tracks at 1.5 seconds. Each position records its source frame, age, inferred status and prediction flag. A turn or stop during a gap can make a forecast wrong. These estimates never feed association, the original track log or the measured Rerun view. The output rate is independent of the observation rate. Late ticks are skipped.
 
 ## What runs where?
 
 - The publisher puts a clock in the unused corner of each grid. A separate workflow step decodes it. A WebSocket per job returns predictions and their source index. The client matches the exact original images in a bounded buffer. It drops late results and skips frames under load to stay near live time. When a cloud group misses the fusion deadline in either hybrid mode, the client can still use a recent local contact within two frames. The log flags these cameras as `local_only`.
 - The default `split_hybrid` uses local contact CNN measurements for people and combines cloud RF-DETR and local contacts for forklifts. The cloud model runs both classes. Use `--detector rfdetr` for cloud boxes alone or `--detector hybrid` to merge both classes. The [projection](src/labinputs/detector.py) undistorts individual points and applies the floor homography. For boxes it corrects the center using class height priors from Shift 02.
-- The [causal tracker](src/labtrack/) fuses synchronized observations using geometry, motion and fine-tuned OSNet descriptors for people. It retains driver evidence. The client rotates OSNet work across up to four cameras per update, prioritizing up to four high-confidence people per view. Adjust `--reid-batch` and `--reid-per-view` to match local compute. In the default hybrid mode, local pose fitting runs on displayed cameras independently of association. Use `--poses forklifts` or `--poses off` to save CPU and skip the RF-Pose backbone download.
+- The [causal tracker](src/labtrack/) fuses synchronized observations using geometry, motion and fine-tuned OSNet descriptors for people. It retains driver evidence. By default the client rotates OSNet work across up to four cameras per update, prioritizing up to four high-confidence people per view. Adjust `--reid-batch` and `--reid-per-view` to match local compute. In the default hybrid mode, local pose fitting runs on displayed cameras independently of association. Use `--poses forklifts` or `--poses off` to save CPU and skip the RF-Pose backbone download.
 - Inspect `live.jsonl` as results arrive. Each row includes the source frames used, elapsed wall time and current tracks. At shutdown `live-stats.json` reports per-session matched FPS and latency, camera counts, association rate and viewer refresh count. `tracks.json` and `tracking-rig.json` are the matching trajectory and calibration for scoring.
 
-## Why the earlier scores differ
+## Score your run
 
-The [v2 tutorial](src/benchmark/) used a simple 3 Hz tracker, a smaller lens radius and a rule that removed people near forklifts. The scorer still counted drivers. Camera Lab used calibrated contacts, stationary-worker and driver evidence, and a retrospective pass that could join fragments using future frames. The online tracker uses only evidence available so far.
-
-| Two-minute Shift 03 comparison | People IDF1 / switches | Forklift IDF1 / switches |
-| --- | ---: | ---: |
-| Previous tutorial, CNN at 3 Hz | 48.39% / 413 | 82.75% / 5 |
-| Camera Lab offline, same 3 Hz CNN cadence | 93.03% / 5 | 98.63% / 0 |
-| Camera Lab offline, CNN people and cloud trucks at 3 Hz | 93.20% / 5 | 100% / 0 |
-| Causal replay, CNN people and hybrid trucks at 3 Hz | 88.83% / 24 | 92.36% / 0 |
-| Camera Lab offline, original 30 Hz observations, 6 Hz scoring | 95.66% / 3 | 98.64% / 0 |
-
-These are controlled replays. The full-rate reference uses the original contact detector and 6 Hz person association. It includes future information. The [benchmark guide](src/labbenchmark/) includes calibration and Re-ID ablations, reduced layouts and commands to score your actual live run.
+After a complete two-minute Shift 03 run starting at frame zero, score the saved tracks locally. The [benchmark guide](src/labbenchmark/) covers the scoring rules and archived data. The archive provides reference labels and camera mounts.
 
 ```bash
-mkdir -p run
 curl -fL https://github.com/Erol444/warehouse-digital-twin/releases/download/v3.0.0/labbenchmark.zip -o run/labbenchmark.zip
-uv run --frozen python -m labbenchmark.score run/labbenchmark.zip
-uv run --frozen python -m labbenchmark.run run/labbenchmark.zip --method reference
-# After a full, uninterrupted two-minute live demo
+
 uv run --frozen python -m labbenchmark.score run/labbenchmark.zip --live run
 ```
 

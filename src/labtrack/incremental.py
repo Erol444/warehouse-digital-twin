@@ -60,7 +60,8 @@ def clusters(observations, vehicle):
 
 
 class _Path:
-    def __init__(self, number, vehicle, t):
+    def __init__(self, number, vehicle, t, *, stabilize_people):
+        self.stabilize = stabilize_people and not vehicle
         self.number = number
         self.vehicle = vehicle
         self.start = t
@@ -78,7 +79,16 @@ class _Path:
         if not inferred:
             self.last_seen = t
         self.members = obs.members
-        self.history.append((t, obs.xy, obs.score, len(obs.members)))
+        point = obs.xy
+        if self.stabilize and self.cab is None and self.history:
+            # Predict only across short gaps. Use elapsed seconds so changing
+            # cadence does not give each noisy floor contact the same weight.
+            dt = t - self.time
+            if dt < 0.5:
+                weight = dt / (dt + 0.22)
+                predicted = self.xy + self.velocity * dt
+                point = predicted * (1 - weight) + point * weight
+        self.history.append((t, point, obs.score, len(obs.members)))
         while self.history[0][0] < t - 4:
             self.history.popleft()
         window = 0.57 if self.vehicle else 0.67
@@ -98,6 +108,9 @@ class _Path:
             multi = sum(n > 1 for _, _, _, n in recent)
             score = sum(q for _, _, q, _ in recent) / len(recent)
             threshold = 0.70 if self.vehicle else 0.685
+            if self.stabilize:
+                # Still require repeated evidence spanning at least 450 ms.
+                threshold = 0.63
             # Short warm-up in place of full-path retrospective quality checks.
             self.confirmed = (
                 len(recent) >= 2
@@ -136,7 +149,18 @@ class _Path:
 class LiveTracker:
     """Causal tracker. Call update once per strictly increasing timestamp in seconds."""
 
-    def __init__(self, rig, appearance=True):
+    def __init__(
+        self,
+        rig,
+        appearance=True,
+        *,
+        forklift_anchor_weight=0.27,
+        stabilize_people=True,
+    ):
+        self.stabilize_people = stabilize_people
+        if not 0 <= forklift_anchor_weight <= 1:
+            raise ValueError("Forklift anchor weight must be in [0, 1]")
+        self.forklift_anchor_weight = forklift_anchor_weight
         self.cameras = {f"F{int(c['cam']):02d}": c for c in cameras(rig)}
         if not self.cameras:
             raise ValueError("At least one camera required")
@@ -168,7 +192,8 @@ class LiveTracker:
                         continue
                     rad = np.linalg.norm(foot - cen)
                     prior = cen + 0.84 * (center - cen)
-                    xy = 0.27 * foot + 0.73 * prior
+                    w = self.forklift_anchor_weight
+                    xy = w * foot + (1 - w) * prior
                     q = (
                         h.score
                         + 0.13 * min(m * 5, 1)
@@ -176,6 +201,8 @@ class LiveTracker:
                         - 0.095 * (m < 0.045)
                     )
                     if rad < 3.30 and q > 0.42:
+                        if hasattr(h, "motion_offset"):
+                            xy = xy + h.motion_offset
                         output[1].append((xy, q, h))
                 else:
                     prior = cen + 0.88 * (center - cen)
@@ -187,6 +214,8 @@ class LiveTracker:
                         - 0.27 * min(0.5, np.linalg.norm(foot - prior))
                     )
                     if rad < 3.25 and q > 0.265:
+                        if hasattr(h, "motion_offset"):
+                            xy = xy + h.motion_offset
                         output[0].append((xy, q, h))
         return clusters(output[0], False), clusters(output[1], True)
 
@@ -231,6 +260,24 @@ class LiveTracker:
                         cost[np.ix_(ii, jj)] += np.clip(0.72 - sim, -0.22, 0.55) * (
                             0.10 + 0.054 * dt[ii]
                         )
+            # Weak continuity cue within a view. Never bypass the geometry gate,
+            # share IDs across cameras, or let one tracker outvote other views.
+            owners = {
+                (h.camera, h.local_id): i
+                for i, path in enumerate(movable)
+                if t - path.time <= 0.5
+                for h in path.members
+                if getattr(h, "local_id", None) is not None
+            }
+            if owners:
+                for j, cluster in enumerate(obs):
+                    matches = {
+                        owners[(h.camera, h.local_id)]
+                        for h in cluster.members
+                        if (h.camera, getattr(h, "local_id", None)) in owners
+                    }
+                    if len(matches) == 1:
+                        cost[matches.pop(), j] -= 0.02
             invalid = np.where(dt > ttl, cur > 0.084, dist > gate)
             cost[invalid] = 99
             for i, j in zip(*linear_sum_assignment(cost)):
@@ -247,7 +294,7 @@ class LiveTracker:
                 if t - p.time < 0.33
             ):
                 continue
-            p = _Path(self.next_id, vehicle, t)
+            p = _Path(self.next_id, vehicle, t, stabilize_people=self.stabilize_people)
             self.next_id += 1
             p.apply(a, t)
             paths.append(p)

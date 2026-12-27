@@ -15,6 +15,7 @@ from deploy import provision
 from labinputs import LabDetector, aligned_rig
 from labinputs.accelerate import backends, configure
 from labtrack import LiveTracker
+from labtrack.async_fusion import AsyncFusion, align_delayed, bridge_tracks
 from labtrack.reid import EventReID
 from liveview import LiveView
 from pose import Pose, PoseEstimator
@@ -35,7 +36,11 @@ class Fusion:
     def __init__(self, opts, rig, names, run):
         self.opts = opts
         self.rig = {f"F{int(c['cam']):02}": c for c in rig}
-        self.tracker = LiveTracker(rig)
+        self.tracker = LiveTracker(
+            rig,
+            forklift_anchor_weight=opts.forklift_anchor_weight,
+            stabilize_people=getattr(opts, "stabilize_people", True),
+        )
         self.detector = LabDetector(opts.detector)
         configure(self.detector, opts.live_backend)
         if (
@@ -67,7 +72,9 @@ class Fusion:
         self.jpeg = ThreadPoolExecutor(3)
         self.pending = None
         self.refreshes = 0
+        self.skipped_windows = 0
         self.rows = []
+        self.run_dir = run
         self.log = (run / "live.jsonl").open("w", buffering=1)
         self.described = dict.fromkeys(names, -1.0)
         self.reid_events = EventReID() if opts.reid_policy == "events" else None
@@ -106,7 +113,7 @@ class Fusion:
             )
         return self.detector.detect(*args, describe=False)
 
-    def update(self, index, items, epoch, fallback):
+    def update(self, index, items, epoch, fallback, render=True):
         t = index / RATE
         begin = time.monotonic()
         batch = [
@@ -117,6 +124,18 @@ class Fusion:
         images = {name: v[1] for name, v in items.items()}
         detected = time.monotonic()
         hits = [h for group in groups.values() for h in group]
+        asynchronous = getattr(self.opts, "async_fusion", False)
+        if asynchronous:
+            # Item tags are relative to the streaming epoch. Track time includes
+            # the optional recording start offset. Keep normal in-window jitter
+            # identical to fixed fusion, correcting only newly admitted late hits.
+            width = self.opts.pose_window
+            first = (index - self.opts.start * RATE) // width * width
+            late = [c for c, v in items.items() if v[0] < first]
+            for h in hits:
+                h.source_time = self.opts.start + items[h.camera][0] / RATE
+            if late:
+                align_delayed(self.tracker, [h for c in late for h in groups[c]], t)
         if self.reid_events:
             selected = self.reid_events.select(
                 self.tracker, hits, t, self.opts.reid_batch, self.opts.reid_per_view
@@ -145,8 +164,11 @@ class Fusion:
         tracks = self.tracker.update(hits, t)
         if self.reid_events:
             self.reid_events.record(self.tracker, t)
+        if asynchronous:
+            emitted = len(tracks)
+            tracks = bridge_tracks(self.tracker, tracks, t, self.opts.fusion_max_age_ms)
         # A slow skeleton fit can skip a visualization tick, never hold up association.
-        if self.pending is None or self.pending.done():
+        if render and (self.pending is None or self.pending.done()):
             if self.pending:
                 self.pending.result()
             self.pending = self.display.submit(self.annotate, t, tracks, images, groups)
@@ -170,6 +192,15 @@ class Fusion:
                 for tr in tracks
             ],
         )
+        if asynchronous:
+            row["late_cameras"] = late
+            row["bridged_ids"] = [tr.identity for tr in tracks[emitted:]]
+        if getattr(self.opts, "cloud_tracker", False):
+            row["camera_tracks"] = [
+                dict(camera=h.camera, local=h.local_id, global_id=h.identity or None)
+                for h in hits
+                if h.local_id is not None
+            ]
         self.log.write(json.dumps(row, separators=(",", ":")) + "\n")
         self.rows.append(row)
 
@@ -258,13 +289,78 @@ def pose_window(senders, end, width):
     return max(v[0] for v in items.values()), items
 
 
+def pose_release(senders, end, width, now, wait_ms, grace_ms, grace_start):
+    """Decide when to close one source window without consuming any results.
+
+    Lanes accept increasing frame tags only. Seeing a later interval means
+    waiting cannot recover a missed one. A grace timer requires real current
+    observations from all but one lane, even when other lanes have advanced.
+    """
+    closed = end / RATE
+    if now < closed:
+        return False, None
+    if now >= closed + wait_ms / 1000:
+        return True, None
+    if grace_ms is None:
+        return False, None
+    start = end - width
+    if all(s.results and s.results[-1][0] >= start for s in senders):
+        return True, None
+    if len(senders) < 4 or grace_ms >= wait_ms:
+        return False, None
+    if grace_start is None:
+        covered = sum(
+            any(start <= frame < end for frame, _ in s.results) for s in senders
+        )
+        if covered < len(senders) - 1:
+            return False, None
+        grace_start = now
+    return now >= grace_start + grace_ms / 1000, grace_start
+
+
+def catch_up(end, now, wait_ms, limit, width=2):
+    """Skip display work before discarding stale source windows."""
+    due = min(limit, int((now - wait_ms / 1000) * RATE))
+    overdue = max(0, (due - end) // width)
+    if overdue >= 3:
+        end += width * (overdue - 1)
+    return end, overdue == 0 or end == limit
+
+
 async def fuse(worker, pool, senders, epoch):
     """Never block publishers on local processing or rewind to a late observation."""
+    opts = worker.opts
+    hz = getattr(opts, "forecast_hz", 0)
+    if not hz:
+        return await _fuse(worker, pool, senders, epoch)
+    from labtrack.forecast import stream
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(
+            stream(
+                worker.rows,
+                worker.run_dir / "forecast.jsonl",
+                epoch=epoch,
+                seconds=opts.seconds,
+                start=opts.start,
+                hz=hz,
+            )
+        )
+        await _fuse(worker, pool, senders, epoch)
+
+
+async def _fuse(worker, pool, senders, epoch):
     opts = worker.opts
     previous = -1
     waiting = None
     window = opts.pose_window if opts.cloud_pose else 0
+    asynchronous = getattr(opts, "async_fusion", False)
+    if asynchronous:
+        selection = AsyncFusion(opts.fusion_max_age_ms, rate=RATE)
+        worker.async_stats = selection.stats
     end = window
+    grace_start = None
+    grace_ms = getattr(opts, "pose_grace_ms", None)
     report = 0
     loop = asyncio.get_running_loop()
     while True:
@@ -281,12 +377,27 @@ async def fuse(worker, pool, senders, epoch):
             raise RuntimeError("No fresh cloud results for 10 seconds")
         if waiting is None and any(s.results for s in senders):
             waiting = now
+        render = True
         if window:
             # Allow for network and GPU jitter, with a fixed wall-clock bound.
-            if end > opts.seconds * RATE or now < end / RATE + opts.pose_wait_ms / 1000:
+            ready, grace_start = pose_release(
+                senders, end, window, now, opts.pose_wait_ms, grace_ms, grace_start
+            )
+            if end > opts.seconds * RATE or not ready:
                 await asyncio.sleep(0.004)
                 continue
-            batch = pose_window(senders, end, window)
+            if asynchronous or window == 2 or (window == 5 and grace_ms is not None):
+                old_end = end
+                end, render = catch_up(
+                    end, now, opts.pose_wait_ms, opts.seconds * RATE, window
+                )
+                worker.skipped_windows += (end - old_end) // window
+            batch = (
+                selection.take(senders, end, window)
+                if asynchronous
+                else pose_window(senders, end, window)
+            )
+            grace_start = None
             end += window
         else:
             partial = waiting is not None and now - waiting >= 0.045
@@ -303,7 +414,13 @@ async def fuse(worker, pool, senders, epoch):
         )
         previous = index
         await loop.run_in_executor(
-            pool, worker.update, index + opts.start * RATE, items, epoch, fallback
+            pool,
+            worker.update,
+            index + opts.start * RATE,
+            items,
+            epoch,
+            fallback,
+            render,
         )
 
 
@@ -331,6 +448,19 @@ async def check_publishers(senders, seconds):
         raise SystemExit(
             "A publisher missed 95% of target FPS before network or inference."
         )
+
+
+def delivery_metrics(rows, timings, cameras, seconds):
+    """Distinguish delivered frames from the tagged observations actually fused."""
+    counts = dict.fromkeys(cameras, 0)
+    for row in rows:
+        for name in row["source_frames"]:
+            counts[name] += 1
+    return dict(
+        fused_camera_fps={k: round(n / seconds, 3) for k, n in counts.items()},
+        mean_views_per_update=round(sum(counts.values()) / len(rows), 2) if rows else 0,
+        p95_update_ms=round(float(np.percentile(timings, 95)), 1) if timings else None,
+    )
 
 
 def run(opts):
@@ -371,16 +501,38 @@ def run(opts):
             time.sleep(0.1)
         if sessions == 8 and len(sources) < 8:
             raise SystemExit("Eight sessions require at least eight cameras.")
+        if sessions in (18, 36) and len(sources) != 36:
+            raise SystemExit("18 and 36 sessions require all 36 cameras.")
         n = min(4, sessions, len(sources))
+        groups = [list(sources.items())[i::n] for i in range(n)]
+        if sessions in (18, 36) or (
+            sessions == 8
+            and len(sources) == 36
+            and (
+                getattr(opts, "cloud_tracker", False)
+                or getattr(opts, "compact_pose", False)
+            )
+        ):
+            # Identical source grids keep the bitrate and camera order fixed across layouts.
+            groups[0].append(groups[2].pop())
+            groups[1].append(groups[3].pop())
         senders = [
             Sender(
-                dict(list(sources.items())[i::n]),
+                dict(groups[i]),
                 opts.seconds,
-                paired=sessions == 8,
+                paired=sessions in (8, 18, 36),
                 cloud_pose=opts.cloud_pose,
             )
             for i in range(n)
         ]
+        for sender in senders:
+            if sessions in (18, 36):
+                sender.split_columns(36 // sessions, opts.seconds)
+            for lane in sender.lanes:
+                lane.forklift_model_id = opts.forklift_model_id
+                lane.cloud_tracker = getattr(opts, "cloud_tracker", False)
+                lane.compact_pose = getattr(opts, "compact_pose", False)
+                lane.tracker_connector = getattr(opts, "tracker_connector", False)
         if opts.pose_diameter:
             from labinputs.packing import PoseLayout
 
@@ -392,13 +544,17 @@ def run(opts):
             return asyncio.run(check_publishers(senders, opts.seconds))
         model = opts.model_id or provision(RUN, opts.deploy)
         api = Cloud()
+        api.inference_cap = getattr(opts, "inference_cap", RATE)
+        api.stream_cells = getattr(opts, "stream_cells", None)
         lanes = [lane for s in senders for lane in s.lanes]
         size = opts.gpu[0]
         estimate = (
             len(lanes) * {"s": 0.1, "m": 0.2, "l": 0.4}[size] * opts.seconds / 3600
         )
+        bounded = getattr(opts, "bounded_stream", False)
+        mode = "bounded deployment" if bounded else "preview"
         print(
-            f"Metered preview: {model} on {len(lanes)} concurrent {opts.gpu} jobs, {RATE} FPS target. "
+            f"Metered {mode}: {model} on {len(lanes)} concurrent {opts.gpu} jobs, {RATE} FPS target. "
             f"At standard rates ~{estimate:.4f} credits plus startup and shutdown. Ctrl+C stops all.",
             flush=True,
         )
@@ -409,8 +565,11 @@ def run(opts):
         (root / "tracks.json").unlink(missing_ok=True)
         completed = False
         try:
+            extra = {"bounded_seconds": opts.seconds} if bounded else {}
             asyncio.run(
-                run_streams(api, model, senders, partial(fuse, worker, pool), size)
+                run_streams(
+                    api, model, senders, partial(fuse, worker, pool), size, **extra
+                )
             )
             completed = bool(worker.rows) and all(
                 min(s.counts.values()) > 0 for s in lanes
@@ -420,9 +579,19 @@ def run(opts):
                 worker.pending.result()
             stats = dict(
                 completed=completed,
+                bounded_stream=bounded,
+                requested_cells=api.stream_cells,
+                inference_cap=api.inference_cap,
                 last_update_frame=worker.rows[-1]["frame"] if worker.rows else None,
                 source_mode="site" if opts.site else "recording",
                 model=model,
+                forklift_model=opts.forklift_model_id,
+                cloud_tracker=getattr(opts, "cloud_tracker", False),
+                compact_pose=getattr(opts, "compact_pose", False),
+                forecast_hz=getattr(opts, "forecast_hz", 0),
+                connector=sessions in (18, 36)
+                or getattr(opts, "tracker_connector", False),
+                forklift_anchor_weight=opts.forklift_anchor_weight,
                 gpu=opts.gpu,
                 seconds=opts.seconds,
                 start=opts.start,
@@ -430,15 +599,25 @@ def run(opts):
                 cloud_pose=opts.cloud_pose,
                 pose_diameter=opts.pose_diameter,
                 pose_window=opts.pose_window if opts.cloud_pose else 0,
+                stabilize_people=getattr(opts, "stabilize_people", True),
+                async_fusion=getattr(opts, "async_fusion", False),
+                fusion_max_age_ms=getattr(opts, "fusion_max_age_ms", None)
+                if getattr(opts, "async_fusion", False)
+                else None,
+                async_stats=getattr(worker, "async_stats", None),
+                pose_grace_ms=getattr(opts, "pose_grace_ms", None),
                 pose_wait_ms=opts.pose_wait_ms
                 if opts.cloud_pose and opts.pose_window
                 else 0,
                 live_backends=backends(worker.detector),
                 reid_policy=opts.reid_policy,
+                reid_batch=opts.reid_batch,
+                reid_per_view=opts.reid_per_view,
                 reid_embeddings=worker.reid_embeddings,
                 reid_batches=worker.reid_batches,
                 target_fps=RATE,
                 updates=len(worker.rows),
+                skipped_windows=worker.skipped_windows,
                 median_local_ms=dict(
                     zip(
                         ("contacts", "osnet", "association"),
@@ -463,12 +642,13 @@ def run(opts):
                 if worker.timings
                 else None,
                 streams={s.name: s.stats() for s in lanes},
+                **delivery_metrics(worker.rows, worker.timings, sources, opts.seconds),
             )
             (root / "live-stats.json").write_text(json.dumps(stats, indent=2))
             (root / "tracks.json").write_text(json.dumps(worker.rows))
         if not worker.rows or any(not min(s.counts.values()) for s in lanes):
             raise SystemExit("Missing camera results. Check live-stats.json.")
         print(
-            f"Previews stopped. Mean matched FPS {sum(sum(s.counts.values()) for s in lanes) / len(sources) / opts.seconds:.2f}, "
+            f"{'Benchmark jobs' if bounded else 'Previews'} stopped. Mean matched FPS {sum(sum(s.counts.values()) for s in lanes) / len(sources) / opts.seconds:.2f}, "
             f"{stats['updates_per_second']} live updates/s. See {root}/live-stats.json"
         )

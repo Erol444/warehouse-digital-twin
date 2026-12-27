@@ -1,10 +1,9 @@
-"""Paced WHIP publishers with one or two independently tracked workflows per source."""
+"""Paced WHIP and loopback RTSP publishers with one or more workflows per source."""
 
 import asyncio
-import json
 import time
 from collections import OrderedDict, deque
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from fractions import Fraction
 from functools import lru_cache
 
@@ -12,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import av
 import cv2 as cv
 import numpy as np
+import orjson
 from aiortc import RTCConfiguration, RTCPeerConnection, VideoStreamTrack
 
 from av import VideoFrame
@@ -81,8 +81,10 @@ def specification(model, grid=1):
 ROW_TILE = 384
 
 
-def row_specification(model, row, count):
-    """Crop one row on the server, then batch only that row's cameras for detection."""
+def row_specification(model, row, count, column=None):
+    """Select a row, a vertical pair, or a single tile before slicing in the cloud."""
+    width, height = (count, 1) if column is None else (1, count)
+    x = 0 if column is None else column
     spec = specification(model, 3)
     steps = spec["steps"]
     steps.insert(
@@ -91,10 +93,10 @@ def row_specification(model, row, count):
             name="row",
             type="roboflow_core/absolute_static_crop@v1",
             images="$inputs.image",
-            x_center=count * ROW_TILE // 2,
-            y_center=row * ROW_TILE + ROW_TILE // 2,
-            width=count * ROW_TILE,
-            height=ROW_TILE,
+            x_center=x * ROW_TILE + width * ROW_TILE // 2,
+            y_center=row * ROW_TILE + height * ROW_TILE // 2,
+            width=width * ROW_TILE,
+            height=height * ROW_TILE,
         ),
     )
     steps[3].update(
@@ -211,6 +213,10 @@ class Sender(VideoStreamTrack):
     def __init__(self, sources, seconds, *, paired=False, cloud_pose=False):
         self.layout = None
         self.cloud_pose = cloud_pose
+        self.cloud_tracker = False
+        self.compact_pose = False
+        self.tracker_connector = False
+        self.forklift_model_id = None
         self.pose_counts = [0, 0]
         super().__init__()
         self.names = list(sources)
@@ -219,6 +225,7 @@ class Sender(VideoStreamTrack):
         if len(sources) > 18:
             raise ValueError("At most 18 cameras per publisher")
         self.grid = 6 if len(sources) > 12 else int(np.ceil(np.sqrt(len(sources))))
+        self.column = None
         self.row_index = None
         self.lanes = [self]
         if paired:
@@ -240,9 +247,13 @@ class Sender(VideoStreamTrack):
         self.count = 0
         self.recent = OrderedDict()
         self.ready = asyncio.Event()
+        self.last_tag_at = None
+        self.replacements = 0
         self.sent = self.received = self.missing = self.responses = 0
         self.latest = None
-        self.results = deque(maxlen=10)
+        # Buffer up to the full cloud pose wait plus a window and scheduling jitter.
+        self.results = deque(maxlen=48 if cloud_pose else 10)
+        self.result_evictions = 0
         self.raw = deque(maxlen=24)
         self.gaps = 0
         self.last = 0
@@ -253,6 +264,25 @@ class Sender(VideoStreamTrack):
         self.last_image = None
         self.encoder = None
         self.decode = None
+
+    def split_columns(self, cameras_per_job, seconds):
+        """Assign one vertical pair or a single tile to each cloud job."""
+        if not self.cloud_pose or len(self.lanes) != 2 or cameras_per_job not in (1, 2):
+            raise ValueError("Requires a two-row cloud pose publisher")
+        if len(self.names) % cameras_per_job:
+            raise ValueError("Cannot split an incomplete column")
+        self.lanes = []
+        for col in range(self.grid):
+            column = self.names[col :: self.grid]
+            for row in range(0, len(column), cameras_per_job):
+                group = column[row : row + cameras_per_job]
+                lane = Sender(
+                    {k: self.sources[k] for k in group}, seconds, cloud_pose=True
+                )
+                lane.grid = self.grid
+                lane.row_index = row
+                lane.column = col
+                self.lanes.append(lane)
 
     def prepare(self, n, live, pts):
         number = n + 1 if live else 0
@@ -354,15 +384,40 @@ class Sender(VideoStreamTrack):
                 self.names,
                 self.row_index,
                 side,
+                sliced=not (self.cloud_tracker or self.compact_pose),
                 rows=grid_rows(self.grid),
+                column=self.column,
             )
         return separate(out, self.grid, self.names, self.row_index)
 
     def accept(self, event):
         out = event["outputs"]
         clock = out.get("clock") or {}
-        if "predictions" not in out:
+        if self.compact_pose:
+            from labinputs.cloudpose import compact_tiles
+
+            predictions = compact_tiles(
+                out,
+                len(self.names),
+                self.grid,
+                self.row_index,
+                self.column,
+                ROW_TILE if self.row_index is not None else tile_side(self.grid),
+                grid_rows(self.grid),
+                tracked=self.cloud_tracker,
+            )
+        elif self.cloud_tracker:
+            from labinputs.cloudpose import tracked_tiles
+
+            predictions = tracked_tiles(out, len(self.names))
+        elif "predictions" in out:
+            predictions = out["predictions"]
+        else:
             return
+        if self.forklift_model_id:
+            from labinputs.cloudpose import combine_classes
+
+            predictions = combine_classes(predictions, out["forklift_predictions"])
         tags = [str(p.get("data", "")) for p in clock.get("predictions", [])]
         if self.epoch is not None:
             self.responses += 1
@@ -371,7 +426,8 @@ class Sender(VideoStreamTrack):
                 continue
             number = int(key)
             if number == 0:
-                self.unpack(out["predictions"])
+                self.unpack(predictions)
+                self.last_tag_at = time.monotonic()
                 self.ready.set()
                 continue
             if self.epoch is None or number <= self.last:
@@ -387,7 +443,7 @@ class Sender(VideoStreamTrack):
             )
             if event.get("latencyMs") is not None:
                 self.service.append(event["latencyMs"])
-            groups = self.unpack(out["predictions"])
+            groups = self.unpack(predictions)
             if self.cloud_pose:
                 for group in groups.values():
                     for p in group:
@@ -397,6 +453,8 @@ class Sender(VideoStreamTrack):
                 for k, img in image.items()
                 if img is not None
             }
+            if len(self.results) == self.results.maxlen:
+                self.result_evictions += 1
             self.results.append((number - 1, self.latest))
             for k in self.latest:
                 self.counts[k] += 1
@@ -410,6 +468,7 @@ class Sender(VideoStreamTrack):
         return dict(
             sent=self.sent,
             last_published_frame=self.last_published,
+            warmup_replacements=self.replacements,
             last_matched_frame=self.last - 1 if self.last else None,
             camera_matches=self.counts,
             **(
@@ -420,6 +479,7 @@ class Sender(VideoStreamTrack):
             matched=self.received,
             expired=self.missing,
             result_gaps=self.gaps,
+            result_evictions=self.result_evictions,
             p95_ms=round(float(np.percentile(self.latency, 95)), 1)
             if self.latency
             else None,
@@ -429,7 +489,7 @@ class Sender(VideoStreamTrack):
         )
 
 
-async def subscribe(api, job, sender):
+async def subscribe(api, job, sender, *, poll=0.5):
     last = -1
     generation = None
     failures = 0
@@ -440,7 +500,7 @@ async def subscribe(api, job, sender):
         if grant.get("ended"):
             raise RuntimeError(f"{sender.name} preview ended")
         if not grant.get("eventsUrl"):
-            await asyncio.sleep(max(0.5, float(grant.get("retryAfterSeconds", 1))))
+            await asyncio.sleep(max(poll, float(grant.get("retryAfterSeconds", 1))))
             continue
         if generation != grant.get("executionGeneration"):
             last = -1
@@ -456,7 +516,7 @@ async def subscribe(api, job, sender):
                 open_timeout=8,
             ) as feed:
                 async for raw in feed:
-                    msg = json.loads(raw)
+                    msg = orjson.loads(raw)
                     if msg["type"] == "gap":
                         sender.gaps += msg["toSeq"] - msg["fromSeq"] + 1
                     if msg["type"] == "end":
@@ -491,35 +551,115 @@ async def managed(ctx):
             await asyncio.to_thread(ctx.__exit__, None, None, None)
 
 
-async def camera(api, model, sender, size, slots, barrier):
+async def bounded_lane(api, sid, spec, lane, size, slots, guard):
+    """Replace a known failed subscription only after cancelling its old job."""
+    transient = (
+        "preview ended",
+        "workflow ended",
+        "subscription disconnected",
+        "returned 404",
+        "returned 410",
+        "returned 502",
+        "returned 503",
+        "returned 504",
+        "Could not reach",
+    )
+    for attempt in range(5):
+        lane.ready.clear()
+        lane.last_tag_at = None
+        async with AsyncExitStack() as stack:
+            async with slots:
+                # Never retry an ambiguous create or a failed cancel.
+                job = await stack.enter_async_context(
+                    managed(api.job(sid, spec, fps=RATE, size=size, guard=guard))
+                )
+            try:
+                await subscribe(api, job, lane, poll=4)
+                raise RuntimeError(f"{lane.name} workflow ended")
+            except RuntimeError as exc:
+                lane.ready.clear()
+                if (
+                    attempt == 4
+                    or lane.epoch is not None
+                    or not any(reason in str(exc) for reason in transient)
+                ):
+                    raise
+        lane.replacements += 1
+        print(f"Replacing stopped warmup job {lane.name} ({attempt + 1}/4)", flush=True)
+        await asyncio.sleep(2 + attempt)
+
+
+def fresh_tag(lane, now):
+    return (
+        lane.ready.is_set()
+        and lane.last_tag_at is not None
+        and now - lane.last_tag_at < 12
+    )
+
+
+async def camera(api, model, sender, size, slots, barrier, source_id=None, guard=None):
     async with AsyncExitStack() as stack:
-        async with slots:
-            sid, url = await stack.enter_async_context(managed(api.source()))
-            pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-            stack.push_async_callback(pc.close)
-            await connect(pc, url, sender, stack)
-        await barrier.wait()
+        pc = None
+        if source_id is None:
+            async with slots:
+                sid, url = await stack.enter_async_context(managed(api.source()))
+                pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+                stack.push_async_callback(pc.close)
+                await connect(pc, url, sender, stack)
+            await barrier.wait()
+        else:
+            sid = source_id
         async with asyncio.TaskGroup() as tasks:
             for lane in sender.lanes:
                 spec = (
                     specification(model, sender.grid)
                     if lane.row_index is None
-                    else row_specification(model, lane.row_index, len(lane.names))
+                    else row_specification(
+                        model, lane.row_index, len(lane.names), lane.column
+                    )
                 )
                 if lane.layout:
                     spec = lane.layout.specification(model)
                 elif lane.cloud_pose:
                     from labinputs.cloudpose import pose_workflow
 
-                    spec = pose_workflow(spec)
+                    spec = pose_workflow(spec, lane.forklift_model_id)
+                    if lane.cloud_tracker:
+                        from labinputs.cloudpose import tracked_workflow
+
+                        side = (
+                            ROW_TILE
+                            if lane.row_index is not None
+                            else tile_side(lane.grid)
+                        )
+                        spec = tracked_workflow(
+                            spec,
+                            lane.grid,
+                            len(lane.names),
+                            lane.row_index,
+                            lane.column,
+                            side,
+                        )
+                    if lane.compact_pose:
+                        from labinputs.cloudpose import compact_workflow
+
+                        spec = compact_workflow(
+                            spec, len(lane.names), tracked=lane.cloud_tracker
+                        )
+                if guard is not None:
+                    tasks.create_task(
+                        bounded_lane(api, sid, spec, lane, size, slots, guard)
+                    )
+                    continue
                 job = await stack.enter_async_context(
                     managed(api.job(sid, spec, fps=RATE, size=size))
                 )
-                tasks.create_task(renew(api, job))
+                if pc is not None:
+                    tasks.create_task(renew(api, job))
                 tasks.create_task(subscribe(api, job, lane))
             while True:
                 await asyncio.sleep(1)
-                if sender.error or pc.connectionState == "failed":
+                if sender.error or (pc is not None and pc.connectionState == "failed"):
                     raise RuntimeError(f"{sender.name} capture or transport failed")
 
 
@@ -532,23 +672,62 @@ def decode_pool(senders):
     return decode
 
 
-async def run_streams(api, model, senders, consume, size="s"):
-    decode = decode_pool(senders)
+async def run_streams(api, model, senders, consume, size="s", *, bounded_seconds=None):
     lanes = [lane for s in senders for lane in s.lanes]
+    cleanup = nullcontext(None)
+    if bounded_seconds is not None:
+        if len(lanes) not in (18, 36) or not 1 <= bounded_seconds <= 120:
+            raise ValueError(
+                "Bounded streaming needs 18 or 36 jobs and 1 to 120 seconds"
+            )
+        from bounded_stream import STARTUP, watchdog
+
+        cleanup = watchdog(bounded_seconds)
+    if len(lanes) in (18, 36) or any(
+        getattr(lane, "tracker_connector", False) for lane in lanes
+    ):
+        # Use the tested connector transport for isolated tracking branches.
+        # Temporary WHIP sources support only two active jobs per publisher.
+        from rtsp_relay import registered_sources
+
+        sources = registered_sources(api, senders)
+        warmup = 460 if bounded_seconds is None else STARTUP
+    else:
+        sources = nullcontext([None] * len(senders))
+        warmup = 270 if any(s.cloud_pose for s in lanes) else 135
+    with decode_pool(senders):
+        async with sources as ids:
+            if bounded_seconds and isinstance(
+                getattr(api, "stream_cells", None), (list, tuple)
+            ):
+                api.placement = dict(zip(ids, api.stream_cells, strict=True))
+            with cleanup as guard:
+                await _run_jobs(
+                    api, model, senders, consume, size, lanes, ids, warmup, guard
+                )
+
+
+async def _run_jobs(api, model, senders, consume, size, lanes, ids, warmup, guard):
     slots = asyncio.Semaphore(4)
     barrier = asyncio.Barrier(len(senders))
     tasks = [
-        asyncio.create_task(camera(api, model, s, size, slots, barrier))
-        for s in senders
+        asyncio.create_task(camera(api, model, s, size, slots, barrier, sid, guard))
+        for s, sid in zip(senders, ids, strict=True)
     ]
+    if guard is not None:
+        tasks.append(asyncio.create_task(guard.keep_alive()))
     try:
-        until = time.monotonic() + (270 if any(s.cloud_pose for s in lanes) else 135)
+        until = time.monotonic() + warmup
         ready = -1
         while True:
             for task in tasks:
                 if task.done():
                     task.result()
-            count = sum(s.ready.is_set() for s in lanes)
+            now = time.monotonic()
+            count = sum(
+                fresh_tag(s, now) if guard is not None else s.ready.is_set()
+                for s in lanes
+            )
             if count != ready:
                 ready = count
                 print(
@@ -558,14 +737,22 @@ async def run_streams(api, model, senders, consume, size="s"):
             if ready == len(lanes):
                 break
             if time.monotonic() > until:
-                raise TimeoutError("Timed out warming up concurrent previews")
+                raise TimeoutError("Timed out warming up concurrent streams")
             await asyncio.sleep(0.25)
         epoch = time.monotonic() + 0.1
+        if guard is not None:
+            guard.measuring(epoch)
         for s in [*senders, *lanes]:
             s.epoch = epoch
         consumer = asyncio.create_task(consume(lanes, epoch))
         tasks.append(consumer)
-        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(
+            tasks,
+            timeout=guard.seconds + 2 if guard is not None else None,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise TimeoutError("Benchmark measurement timed out")
         for task in done:
             task.result()
     finally:
@@ -573,7 +760,6 @@ async def run_streams(api, model, senders, consume, size="s"):
             if not task.done():
                 task.cancel()
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        decode.shutdown(wait=True)
         for result in results:
             if isinstance(result, Exception):
                 raise result

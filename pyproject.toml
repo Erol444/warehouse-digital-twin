@@ -13,6 +13,7 @@ dependencies = [
   "onnxruntime>=1.23",
   "aiortc==1.14.0",
   "websockets>=14,<17",
+  "orjson>=3.10,<4",
 ]
 
 [build-system]

@@ -1,0 +1,11 @@
+model,cloud_jobs,target_hz,fusion,matched_fps_per_camera,views_per_scheduled_window,tracker_updates,people_idf1,people_id_switches,people_false_positives,people_misses,forklifts_idf1,forklifts_id_switches,forklifts_false_positives,forklifts_misses
+RF-DETR Keypoint 768,8 Small,3,fixed,5.98,35.73,360,0.954,4,190,2126,0.9925,0,0,64
+RF-DETR Keypoint 768,8 Small,6,async,5.926,34.39,720,0.9514,5,585,1855,0.9946,0,2,44
+RF-DETR Keypoint 768,8 Small,6,async,5.162,27.35,708,0.8798,29,435,3874,0.8789,6,4,284
+RF-DETR Keypoint 768,8 Small,6,fixed,5.092,28.74,720,0.9465,3,18,2903,0.9769,0,5,190
+RF-DETR Keypoint 768,8 Small,6,fixed,4.021,20.61,720,0.8025,22,382,8608,0.8922,1,17,787
+RF-DETR Keypoint 768,4 Medium,6,async,3.893,21.82,699,0.9315,10,136,2632,0.9874,0,3,105
+RF-DETR Keypoint 768,8 Medium,6,async,5.841,32.23,716,0.892,18,788,2897,0.9917,0,0,71
+RF-DETR Keypoint 768,8 Medium,6,async,5.566,26.75,688,0.6418,73,464,6805,0.4988,12,8,597
+Camera Lab CNN,,6,fixed,,,720,0.9119,19,789,2512,0.9669,0,278,17
+Camera Lab CNN,,30,fixed,,,3600,0.904,48,1273,2428,0.9673,0,275,16

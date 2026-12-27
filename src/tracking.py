@@ -38,6 +38,7 @@ class Hit:
     cloud: bool = False
     descriptor: np.ndarray | None = None
     identity: int = 0
+    local_id: int | None = None
 
 
 class Detector:

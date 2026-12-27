@@ -1,4 +1,4 @@
-"""Roboflow Cloud Streaming. Short-lived WHIP input and a bounded preview only."""
+"""Roboflow Cloud Streaming. Previews and opt-in bounded benchmark jobs."""
 
 import asyncio
 import contextlib
@@ -86,17 +86,25 @@ class Cloud:
                 time.sleep(1)
 
     @contextlib.contextmanager
-    def job(self, sid, spec, *, fps=30, size="s"):
+    def job(self, sid, spec, *, fps=30, size="s", guard=None):
+        if guard is not None:
+            guard.check()
+        placement = getattr(self, "placement", {})
         job = self.call(
             "POST",
             f"/video-sources/v1/{sid}/jobs",
             dict(
                 workflowSpecification=spec,
                 mode="stream",
-                purpose="preview",
+                purpose="preview" if guard is None else "deployment",
                 processorSize=f"gpu-{size}-v1",
                 recoveryPolicy="none",
-                maxFps=fps,
+                maxFps=min(fps, getattr(self, "inference_cap", fps)),
+                **(
+                    {"cell": placement[sid]}
+                    if guard is not None and sid in placement
+                    else {}
+                ),
                 **(
                     {"captureBufferSize": 1}
                     if any(
@@ -109,6 +117,8 @@ class Cloud:
         )["job"]
         path = "/video-jobs/v1/" + quote(job["id"], safe="")
         try:
+            if guard is not None:
+                guard.send("add", job["id"])
             price = job.get("processingPrice", {}).get("creditsPerHour")
             if (
                 price is not None
@@ -120,6 +130,8 @@ class Cloud:
             yield path
         finally:
             self.stop(path + "/cancel")
+            if guard is not None:
+                guard.send("remove", job["id"])
 
 
 def workflow(model_id):

@@ -1,6 +1,6 @@
 # Camera Lab tracking benchmark
 
-The original offline run reached **95.66% people IDF1 and 98.64% forklift IDF1** over the continuous two-minute Shift 03. Replaying Camera Lab from its archived observations reproduced every track ID and position across all 3,600 frames. The [earlier 48.39% people result](../benchmark/) came from the public demo's lightweight 3 Hz tracker. It used a different calibration, a smaller detection radius and different association rules.
+See the [current tracker results](../../README.md#tracking-benchmarks) and [Shift 03 CSV](shift03.csv) for source-time replays on saved observations. IDF1 in the CSV is a fraction. Each row covers the entire shift. The cloud rows reuse the recorded detection and appearance inputs. The two local rows use the same OSNet features at 6 Hz. The release archives below contain separate recordings and frozen trajectories. Use the [live scorer](#score-an-existing-live-recording) to evaluate your own run.
 
 ## Reproduce the v5 live comparison
 
