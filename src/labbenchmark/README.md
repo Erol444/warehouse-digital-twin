@@ -1,10 +1,27 @@
 # Camera Lab tracking benchmark
 
+[Publisher settings, session layouts and troubleshooting](operations.md) · [Quickstart](../../README.md#run-the-recorded-warehouse-live)
+
 ## Live Cloud Streaming
 
 ### Early release
 
 The [latest results](../../README.md#live-results) use a 6 Hz CPU tracker, stabilized people tracking, event-based OSNet, a 333 ms source-age limit and a 0.75 forklift anchor weight. All eight Small jobs processed 384 px tiles with RF-DETR Keypoint 768. Each received 30 FPS input in the pre-encoded runs, capped at 6 FPS for inference. Live CPU encoding and the `high` and `linked` pre-encoded runs used a 1.9 Mbps H.264 limit per publisher. Earlier tests used 850 kbps.
+
+| Live run | People IDF1 / switches | Forklift IDF1 / switches | Updates / 720 | Matched FPS per camera | Latency p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Live CPU encoding | 85.92% / 23 | 75.28% / 4 | 720 | 5.30 | 815 / 855 ms |
+| Live CPU encoding, repeat | 92.02% / 13 | 87.94% / 4 | 719 | 5.33 | 836 / 908 ms |
+| Live CPU encoding, competing workload | 82.20% / 69 | 84.76% / 11 | 612 | 5.13 | 759 / 1,235 ms |
+| Pre-encoded grids, identity recovery | 95.06% / 7 | 98.74% / 1 | 720 | 5.79 | 825 / 870 ms |
+| Pre-encoded grids, edge filter | 91.81% / 8 | 98.99% / 0 | 720 | 5.50 | 823 / 859 ms |
+| Early release | 90.65% / 11 | 99.46% / 0 | 720 | 5.99 | 703 / 1,113 ms |
+| Fixed 3 s wait | 75.00% / 31 | 96.57% / 0 | 661 | 5.47 | 3,066 / 3,144 ms |
+| Early release, live encoding under CPU load | 67.53% / 41 | 72.00% / 3 | 528 | 3.76 | 2,935 / 3,823 ms |
+
+We streamed the same two-minute Shift 03 at playback speed. The live CPU runs read 36 original MP4s, resized and tiled the frames, stamped their source index and encoded four H.264 streams during playback. The pre-encoded runs sent prepared grids. In both cases detection, Re-ID and tracking ran live. The last three rows show earlier 850 kbps tests with a 3 s wait limit.
+
+IDF1 compares tracks with ground truth at video time. Latency measures time from the newest contributing source frame to tracker output. We tuned and evaluated on this simulated shift.
 
 | Run | Maximum wait | Host CPU, mean | Grid frames sent / 14,400 | Views per window | Rerun updates | Median wait after last used reply |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
