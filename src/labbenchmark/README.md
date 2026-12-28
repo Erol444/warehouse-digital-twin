@@ -13,28 +13,44 @@ The main table scores each update at its source time. The first two score column
 | 0.8 s | 54.29% / 38 | 41.99% / 1 | 90.36% / 10 | 1913 | 68.0% | 0.05 / 0.03 |
 | 2 s | 44.14% / 48 | 22.29% / 1 | 89.28% / 10 | 824 | 58.4% | 0.15 / 0.28 |
 | 3 s | 43.98% / 39 | 14.99% / 0 | 94.50% / 4 | 88 | 39.8% | 1.30 / 0.34 |
+| 10 s | 33.05% / 37 | 1.56% / 0 | 88.78% / 13 | 22 | 48.8% | 0.09 / 0.54 |
 
 The third score column excludes temporary estimates across short gaps. Expired views arrived outside the tracker's source-age allowance. Host CPU is the mean across the whole machine. Other traffic estimates exclude the benchmark process tree. All runs started after a quiet preflight check. Host load varied during playback.
+
+### How far apart do results arrive?
+
+The completed 10 s run had **1,742 source frames** with a reply from at least two jobs. For those frames, the first and last replies arrived within **2.12 s** of each other at p95. The largest observed gap was **10.85 s**. **37 gaps exceeded five seconds.**
+
+No single source frame appeared in all eight jobs. At 6 Hz the tracker can group five consecutive source frames. All eight jobs contributed to 435 of 720 such windows. In those complete windows, the gap between the first reply and the last job's first reply was 1.35 s at p95 and 10.96 s at most.
+
+The longest observed delay from a scheduled source frame to its reply was 11.83 s. That includes the publisher, network, processing and local receipt. The workflow itself reported a p95 of 0.48 s. That measures a different interval. Only received replies have measurable delays. Dropped frames and results arriving after shutdown are absent. These times describe the completed run.
+
+**Five seconds is not a reliable upper bound.** Four attempts at the original bitrate stopped after all jobs fell more than ten seconds behind. The largest same-frame gaps were 11.17, 6.38, 7.16 and 34.01 seconds. In the fourth attempt, three jobs returned frame 2356 at 81.219, 102.910 and 115.230 seconds after the start. The archive includes their timing records under `interrupted-*/arrival-times.json`. The accuracy tables only include complete shifts.
+
+The fourth attempt and the completed 10 s run used a lightweight timestamp marker during warmup and shutdown. For the completed run we also reduced the H.264 bitrate cap per publisher from 1.9 Mbps to 850 kbps, raised CRF from 21 to 28 and increased the keyframe interval from 120 to 300 frames. The inputs, tile resolution, frame rate and model stayed the same. Compression can affect detections, and delivery varied. Use the paired replay below to isolate the wait on the same cloud outputs.
 
 ### Same replies, different waits
 
 We saved matched cloud replies and their arrival times. Replaying the original scheduling decisions reproduced all emitted track IDs, positions and scores. We then used fixed deadlines, allowing only replies received by each deadline. This removes local scheduling jitter, so a replay may differ from its live run at the same wait. Compare rows with the same **live wait** to isolate the effect of buffering. These are offline diagnostics. They cannot restore replies missing from the recording.
 
-| Live wait | Replay wait | People IDF1 / switches | Forklift IDF1 / switches | Views per window | Expired views |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 0.8 s | 0.8 s | 90.06% / 11 | 95.52% / 1 | 30.26 | 1923 |
-| 0.8 s | 2 s | 93.66% / 7 | 91.13% / 2 | 32.66 | 351 |
-| 0.8 s | 3 s | 93.66% / 7 | 91.13% / 2 | 33.08 | 64 |
-| 2 s | 0.8 s | 83.91% / 19 | 75.44% / 3 | 30.08 | 2345 |
-| 2 s | 2 s | 89.61% / 10 | 91.40% / 1 | 32.45 | 828 |
-| 2 s | 3 s | 90.78% / 9 | 91.62% / 1 | 32.97 | 429 |
-| 3 s | 0.8 s | 88.58% / 19 | 99.42% / 0 | 30.96 | 1393 |
-| 3 s | 2 s | 92.64% / 7 | 99.56% / 0 | 32.81 | 240 |
-| 3 s | 3 s | 95.24% / 4 | 99.56% / 0 | 33.05 | 88 |
+| Live wait | Replay wait | People IDF1 / switches | Forklift IDF1 / switches | Updates | Views per window | Expired views |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.8 s | 0.8 s | 90.06% / 11 | 95.52% / 1 | 699 | 30.26 | 1923 |
+| 0.8 s | 2 s | 93.66% / 7 | 91.13% / 2 | 718 | 32.66 | 351 |
+| 0.8 s | 3 s | 93.66% / 7 | 91.13% / 2 | 718 | 33.08 | 64 |
+| 2 s | 0.8 s | 83.91% / 19 | 75.44% / 3 | 719 | 30.08 | 2345 |
+| 2 s | 2 s | 89.61% / 10 | 91.40% / 1 | 720 | 32.45 | 828 |
+| 2 s | 3 s | 90.78% / 9 | 91.62% / 1 | 720 | 32.97 | 429 |
+| 3 s | 0.8 s | 88.58% / 19 | 99.42% / 0 | 719 | 30.96 | 1393 |
+| 3 s | 2 s | 92.64% / 7 | 99.56% / 0 | 720 | 32.81 | 240 |
+| 3 s | 3 s | 95.24% / 4 | 99.56% / 0 | 720 | 33.05 | 88 |
+| 10 s | 3 s | 65.61% / 37 | 69.68% / 4 | 699 | 30.77 | 1511 |
+| 10 s | 5 s | 83.54% / 21 | 91.73% / 1 | 720 | 31.75 | 687 |
+| 10 s | 10 s | 89.97% / 13 | 99.17% / 0 | 720 | 32.54 | 22 |
 
 ### Verify the buffer benchmark
 
-The [archive](../../assets/shift03-buffers.zip) includes numeric tracks, camera centers, per-camera coverage, timing, frame indices, input hashes, scores and paired replay metrics. Each row of `arrival-times.json` contains the camera group, zero-based frame index, local receipt time in seconds since streaming began and workflow latency in milliseconds when available. The shorter runs logged matched replies only and retained four seconds of source frames.
+The [archive](../../assets/shift03-buffers.zip) includes numeric tracks, camera centers, per-camera coverage, timing, frame indices, input hashes, scores and paired replay metrics. Each row of `arrival-times.json` contains the camera group, zero-based frame index, local receipt time in seconds since streaming began and workflow latency in milliseconds when available. The shorter runs logged matched replies only and retained four seconds of source frames. The 10 s trace logs readable tags before the client checks its frame cache. Use it to measure late arrivals.
 
 From the repository root, re-score the saved live tracks locally with the public reference labels.
 
@@ -42,7 +58,7 @@ From the repository root, re-score the saved live tracks locally with the public
 mkdir -p run
 curl -fL https://github.com/Erol444/warehouse-digital-twin/releases/download/v3.0.0/labbenchmark.zip -o run/labbenchmark.zip
 unzip -oq assets/shift03-buffers.zip -d run/buffer-results
-for ms in 800 2000 3000; do
+for ms in 800 2000 3000 10000; do
   dir="run/buffer-results/wait-$ms"
   uv run --frozen python -m labbenchmark.score run/labbenchmark.zip \
     --live "$dir" --json "$dir/rescored.json"

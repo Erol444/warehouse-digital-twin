@@ -21,10 +21,13 @@ The warehouse twin streams 36 simulated fisheye cameras through eight Small [Rob
 | 0.8 s | 91.36% / 10 | 95.73% / 1 | 689 / 720 | 5.632 | 30.18 | 900 / 977 |
 | 2 s | 89.61% / 10 | 91.40% / 1 | 720 / 720 | 5.683 | 32.46 | 2089 / 2146 |
 | 3 s | 95.24% / 4 | 99.56% / 0 | 720 / 720 | 5.625 | 33.05 | 3078 / 3115 |
+| 10 s | 89.97% / 13 | 99.17% / 0 | 720 / 720 | 5.653 | 32.54 | 10080 / 10118 |
 
 Each row is a separate live run of the same two-minute Shift 03 at 30 FPS, with inference capped at 6 FPS per job. All cameras contributed. IDF1 compares tracks to the scene at the **video timestamp**. Delay measures the age of the newest observation when the client emitted the update. A buffered twin shows the past.
 
-Cloud delivery varied between runs. In the three-second run, rescoring without short gap estimates gave 94.50% people IDF1. The [paired replay](src/labbenchmark/#same-replies-different-waits) compares waits on identical replies and shows how much of the difference persists.
+The 10 s run used a lower upload bitrate after [four interrupted attempts](src/labbenchmark/#how-far-apart-do-results-arrive). In the three-second run, rescoring without short gap estimates gave 94.50% people IDF1.
+
+**Does waiting longer help?** On the [same replies from the 10 s run](src/labbenchmark/#same-replies-different-waits), a three-second deadline missed 21 updates. Five seconds restored every update. Ten seconds recovered more views and reduced ID switches, at the cost of a more delayed display. The separate live runs above include different delivery conditions.
 
 [Wall-clock scores and delivery timing](src/labbenchmark/#live-cloud-streaming) · [Scoring inputs (ZIP)](assets/shift03-buffers.zip) · [Score your own run](#score-your-run) · [Earlier 3 Hz and 6 Hz runs](src/labbenchmark/#earlier-3-hz-and-6-hz-runs)
 
