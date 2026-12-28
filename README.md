@@ -18,13 +18,17 @@ The warehouse twin streams 36 simulated fisheye cameras through eight Small [Rob
 
 | Live run | People IDF1 / switches | Forklift IDF1 / switches | Updates / 720 | Matched FPS per camera | Latency p50 / p95 |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| Edge filter + identity recovery | 95.06% / 7 | 98.74% / 1 | 720 | 5.79 | 825 / 870 ms |
+| Stricter edge filter | 91.81% / 8 | 98.99% / 0 | 720 | 5.50 | 823 / 859 ms |
 | Early release | 90.65% / 11 | 99.46% / 0 | 720 | 5.99 | 703 / 1,113 ms |
 | Fixed 3 s wait | 75.00% / 31 | 96.57% / 0 | 661 | 5.47 | 3,066 / 3,144 ms |
 | Early release, live encoding under CPU load | 67.53% / 41 | 72.00% / 3 | 528 | 3.76 | 2,935 / 3,823 ms |
 
-We streamed the same two-minute Shift 03 at playback speed. Detection, Re-ID and tracking ran live. The first two runs used identical pre-encoded uploads. The CLI encodes as it reads, as in the last run, where host CPU averaged 99.5% and the publishers dropped frames. IDF1 compares each track to ground truth at video time. Latency runs from the newest contributing source frame to the emitted update.
+We streamed the same two-minute Shift 03 at playback speed. Detection, Re-ID and tracking ran live. The first two rows used identical pre-encoded video at up to 1.9 Mbps per publisher and a 750 ms maximum wait. The other rows used 850 kbps and a 3 s maximum wait. The CLI encodes as it reads, as in the last run, where host CPU averaged 99.5% and the publishers dropped frames. IDF1 compares each track to ground truth at video time. Latency runs from the newest contributing source frame to the emitted update.
 
-The early run released 719 windows before the deadline. Checking those same replies against the fixed timer gave identical camera selections for all 720 updates. CPU load and cloud delivery varied across runs, so the score differences include more than scheduling.
+**Cloud delivery mattered.** The latest run received more usable camera views before the deadline. Replaying both trackers on identical detections showed that identity recovery helped most when cameras fell behind. [Compare those replays and see the latency breakdown](src/labbenchmark/#early-release).
+
+For the first row, add `--high-quality-uplink --pose-wait-ms 750` to the [hosted keypoint command](#run-with-a-hosted-keypoint-model). We tuned and evaluated on this simulated shift. Results can vary with host load, bandwidth and cloud response times.
 
 [Timing and scoring instructions](src/labbenchmark/#early-release) · [Scoring inputs (ZIP)](assets/shift03-release.zip) · [Earlier buffer comparison](src/labbenchmark/#fixed-wait-comparison) · [Score your own run](#score-your-run)
 
@@ -59,11 +63,13 @@ uv run --frozen warehouse --cloud-pose --model-id "${POSE_MODEL_ID:?Set POSE_MOD
   --fusion-max-age-ms 333 --no-viewer
 ```
 
+For the higher-quality profile, include `--high-quality-uplink` in your publisher check too. Allow headroom above 7.6 Mbps for the four publishers.
+
 Use `--pose-wait-ms` to override the 3000 ms maximum wait. Add `--no-release-when-ready` for the fixed timer. Valid values are 0–10000. A longer wait retains more frames in memory and extends the final drain after playback. To try the separate present-time forecast, use `--pose-wait-ms 800 --forecast-hz 15`. Forecasts expire after 1.5 seconds. The Nano box pipeline and `--pose-window 0` use a separate synchronizer.
 
 ### Measure live latency
 
-The compact eight-job profile limits each paired publisher to 850 kbps of H.264 payload using a rate buffer. Short bursts, protocol overhead and retransmissions can raise the actual upload rate. The encoder preserves detail in the timestamp region and publishes a blank frame with a zero marker during warmup and drain.
+The compact eight-job profile limits each paired publisher to 850 kbps of H.264 payload by default. The higher-quality setting raises this to 1.9 Mbps. Short bursts, protocol overhead and retransmissions can raise the actual upload rate. The encoder preserves detail in the timestamp region and publishes a blank frame with a zero marker during warmup and drain.
 
 Set `WAREHOUSE_TRACE=1` before starting the command above. After shutdown, summarize the timing files without opening new jobs.
 

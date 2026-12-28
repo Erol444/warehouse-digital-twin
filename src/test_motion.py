@@ -127,6 +127,16 @@ class CompactTrackTests(unittest.TestCase):
             patch.object(sys, "argv", args),
         ):
             self.assertTrue(arguments().compact_pose)
+            self.assertFalse(arguments().high_quality_uplink)
+            with patch.object(
+                sys, "argv", args + ["--high-quality-uplink", "--sessions", "8"]
+            ):
+                self.assertTrue(arguments().high_quality_uplink)
+            with patch.object(
+                sys, "argv", args + ["--high-quality-uplink", "--sessions", "4"]
+            ):
+                with self.assertRaises(SystemExit):
+                    arguments()
             self.assertFalse(arguments().cloud_tracker)
             args.append("--cloud-tracker")
             self.assertTrue(arguments().cloud_tracker)

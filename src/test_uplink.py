@@ -32,16 +32,21 @@ class TestUplink(unittest.TestCase):
             source.read.assert_called_once_with(0)
 
     def test_clock_survives_rate_limited_encoding(self):
+        for high_quality in (False, True):
+            with self.subTest(high_quality=high_quality):
+                self.check_clock(high_quality)
+
+    def check_clock(self, high_quality):
         encoder = av.CodecContext.create("libx264", "w")
         encoder.width, encoder.height = 1920, 768
         encoder.pix_fmt = "yuv420p"
         encoder.time_base = Fraction(1, 90000)
         encoder.framerate = Fraction(RATE, 1)
         encoder.thread_count = 3
-        protect_clock = configure(encoder)
+        protect_clock = configure(encoder, high_quality=high_quality)
         encoder.open()
         self.assertFalse(encoder.options, "Unused libx264 options")
-        self.assertEqual(encoder.max_bit_rate, 850_000)
+        self.assertEqual(encoder.max_bit_rate, 1_900_000 if high_quality else 850_000)
         decoder = av.CodecContext.create("h264", "r")
         decoder.thread_count = 1
         qr = cv.QRCodeDetector()

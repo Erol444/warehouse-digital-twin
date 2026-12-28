@@ -213,7 +213,10 @@ class LiveTracker:
                         - 0.09 * rad
                         - 0.27 * min(0.5, np.linalg.norm(foot - prior))
                     )
-                    if rad < 3.25 and q > 0.265:
+                    # At grazing angles small pixel errors displace feet by meters.
+                    # Require stronger evidence there before fusing with a nearer view.
+                    threshold = 0.38 if self.stabilize_people and rad >= 2.6 else 0.265
+                    if rad < 3.25 and q > threshold:
                         if hasattr(h, "motion_offset"):
                             xy = xy + h.motion_offset
                         output[0].append((xy, q, h))
@@ -228,6 +231,12 @@ class LiveTracker:
             for p in paths
             if p.cab is not None
             or t - p.time <= ttl
+            or (
+                p.stabilize
+                and p.confirmed
+                and t - p.time <= 3
+                and np.linalg.norm(p.velocity) > 0.085
+            )
             or (p.confirmed and t - p.time < 12 and np.linalg.norm(p.velocity) < 0.04)
         ]
         movable = [p for p in paths if p.cab is None]
@@ -279,6 +288,15 @@ class LiveTracker:
                     if len(matches) == 1:
                         cost[matches.pop(), j] -= 0.02
             invalid = np.where(dt > ttl, cur > 0.084, dist > gate)
+            if self.stabilize_people and not vehicle:
+                # Beyond the normal timeout only reconnect a walking track to
+                # a strong contact near its extrapolated position. No gap filling.
+                walking = (dt > ttl) & (np.linalg.norm(v, axis=1)[:, None] > 0.085)
+                if walking.any():
+                    off_course = cdist(x + v * dt, pts) > 0.20
+                    invalid = np.where(
+                        walking, off_course | (cur > 0.85) | (q < 0.50), invalid
+                    )
             cost[invalid] = 99
             for i, j in zip(*linear_sum_assignment(cost)):
                 if cost[i, j] < 1:
@@ -299,16 +317,40 @@ class LiveTracker:
             p.apply(a, t)
             paths.append(p)
 
+    def _driver_candidate(self, driver, obs, t):
+        """A dormant cab association must yield to a nearby walking track."""
+        if driver.feature is not None and obs.feature is not None:
+            if driver.feature @ obs.feature < 0.4:
+                return False
+        for path in self.paths[0]:
+            dt = t - path.time
+            if path.confirmed and path.cab is None and dt <= 1:
+                offset = obs.xy - (path.xy + path.velocity * dt)
+                if np.linalg.norm(offset) < 0.088 + 0.144 * dt:
+                    return False
+        return True
+
     def _cab(self, people, t):
         # Only infer an operator after repeated person evidence alongside a moving vehicle.
         trucks = [p for p in self.paths[1] if p.confirmed and p.time == t]
         by_id = {p.number: p for p in trucks}
+        known_trucks = {p.number for p in self.paths[1]}
+        # Remove dormant driver paths before ordinary pedestrian matching.
+        # Otherwise the stationary-path grace period can prolong a stale ID.
+        self.paths[0][:] = [
+            p
+            for p in self.paths[0]
+            if not (p.stabilize and p.cab is not None and t - p.last_cab > 16)
+        ]
         occupied = set()
         remaining = list(people)
         for p in self.paths[0]:
             if p.cab is None:
                 continue
-            if t - p.last_cab > 6:
+            # Remember an established driver through a longer occlusion only
+            # while its truck is tracked. Stop emitting inferred occupants at 6 s.
+            hidden = t - p.last_cab
+            if hidden > 6 and (not p.stabilize or p.cab not in known_trucks):
                 p.cab = None
                 continue
             truck = by_id.get(p.cab)
@@ -316,14 +358,26 @@ class LiveTracker:
                 continue
             occupied.add(p.cab)
             near = [o for o in remaining if np.linalg.norm(o.xy - truck.xy) < 0.176]
-            remaining = [
-                o for o in remaining if np.linalg.norm(o.xy - truck.xy) >= 0.176
-            ]
+            if hidden > 6:
+                near = [
+                    o
+                    for o in near
+                    if np.linalg.norm(o.xy - truck.xy) < 0.116
+                    and self._driver_candidate(p, o, t)
+                ]
+            else:
+                remaining = [
+                    o for o in remaining if np.linalg.norm(o.xy - truck.xy) >= 0.176
+                ]
             if near:
                 o = min(near, key=lambda ob: np.linalg.norm(ob.xy - truck.xy))
+                if hidden > 6:
+                    remaining = [
+                        candidate for candidate in remaining if candidate is not o
+                    ]
                 p.last_cab = t
                 p.apply(Cluster(truck.xy, o.score, o.members, o.feature), t)
-            else:
+            elif hidden <= 6:
                 p.apply(Cluster(truck.xy, 0.0, [], None), t, inferred=True)
         self._match(remaining, t, False)
         free = [truck for truck in trucks if truck.number not in occupied]

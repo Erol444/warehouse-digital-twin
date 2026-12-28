@@ -265,6 +265,7 @@ class Sender(VideoStreamTrack):
         self.last_image = None
         self.encoder = None
         self.protect_clock = None
+        self.high_quality_uplink = False
         self.encoding_live = None
         self.probe = None
         self.decode = None
@@ -359,7 +360,9 @@ class Sender(VideoStreamTrack):
             if compact_pair:
                 from uplink import configure
 
-                self.protect_clock = configure(codec)
+                self.protect_clock = configure(
+                    codec, high_quality=self.high_quality_uplink
+                )
             self.encoder = codec
         frame.pts = pts
         frame.time_base = self.encoder.time_base

@@ -4,15 +4,43 @@
 
 ### Early release
 
-The [latest results](../../README.md#live-results) use a 6 Hz CPU tracker, stabilized people tracking, event-based OSNet, a 333 ms source-age limit and a 0.75 forklift anchor weight. All eight Small jobs processed 384 px tiles with RF-DETR Keypoint 768. Each received 30 FPS input in the pre-encoded runs, capped at 6 FPS for inference. Each publisher used an 850 kbps H.264 limit.
+The [latest results](../../README.md#live-results) use a 6 Hz CPU tracker, stabilized people tracking, event-based OSNet, a 333 ms source-age limit and a 0.75 forklift anchor weight. All eight Small jobs processed 384 px tiles with RF-DETR Keypoint 768. Each received 30 FPS input in the pre-encoded runs, capped at 6 FPS for inference. The `high` and `linked` runs used a 1.9 Mbps H.264 limit per publisher. Earlier tests used 850 kbps.
 
-| Upload | Release | Host CPU, mean | Grid frames sent / 14,400 | Views per window | Rerun updates | Median wait after last used reply |
+| Run | Maximum wait | Host CPU, mean | Grid frames sent / 14,400 | Views per window | Rerun updates | Median wait after last used reply |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Pre-encoded | Early | 71.0% | 14,400 | 35.15 | 712 | 173 ms |
-| Pre-encoded | Fixed | 57.1% | 14,400 | 30.39 | 647 | 2,472 ms |
-| Live encoder under load | Early | 99.5% | 3,620 | 18.07 | 350 | 1,211 ms |
+| linked | 750 ms | 73.4% | 14,400 | 33.29 | 716 | 144 ms |
+| high | 750 ms | 60.5% | 14,400 | 30.19 | 720 | 114 ms |
+| early | 3 s | 71.0% | 14,400 | 35.15 | 712 | 173 ms |
+| fixed | 3 s | 57.1% | 14,400 | 30.39 | 647 | 2,472 ms |
+| stress | 3 s | 99.5% | 3,620 | 18.07 | 350 | 1,211 ms |
 
-All 36 cameras contributed in each run. Rerun logging can skip a render while the tracker continues. The fixed run included short CPU saturation spikes. The live encoder stress test covers the whole shift but missed most source frames. Recheck throughput on your own host before relying on a live site.
+All 36 cameras contributed in each run. Rerun logging can skip a render while the tracker continues. The fixed run included short CPU saturation spikes. The live encoder stress test covers the whole shift but missed most source frames. In a separate 10-second local publisher check with `--high-quality-uplink`, the CLI encoded 28.50–28.89 FPS per grid against a 30 FPS target. Check throughput on your own host before relying on a live site.
+
+On the `early` trace, checking the same replies against the fixed timer gave identical camera selections for all 720 updates. The other live runs received different replies.
+
+The edge filter requires stronger person evidence far from the sensor axis, where a small keypoint error can move the floor contact substantially. The `linked` run also preserves a confirmed driver's association with a tracked forklift for up to 16 seconds, suppressing the unseen driver after 6 seconds. A returning pedestrian can reclaim a confirmed ID for up to 3 seconds if the observed contact agrees with the predicted motion. No future frames are used.
+
+| Run | Early windows | Missed windows | Late views | Expired views | Fused FPS per camera | Observation age p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| linked | 295 | 0 | 143 | 494 | 5.55 | 865 / 966 ms |
+| high | 81 | 0 | 509 | 1,467 | 5.03 | 889 / 960 ms |
+
+Observation age includes every contributing camera frame. The headline update latency uses the newest one. Both end when the CPU tracker emits the update, before the viewer draws it. We tuned on this simulated shift, so the results measure this workload. An eight-Medium attempt at an 8 FPS inference cap timed out during warmup with six jobs ready. It produced no shift data.
+
+#### Did identity recovery help?
+
+We replayed each run's saved detections, source timestamps and cached appearance features through both versions of the tracker in order. The edge filter stayed on. These are controlled replays, separate from the live tests above.
+
+| Detection inputs | People IDF1 / switches without recovery | With recovery |
+| --- | ---: | ---: |
+| `linked` | 95.05% / 7 | 95.06% / 7 |
+| `high` | 91.81% / 8 | 94.63% / 3 |
+
+The larger gain on `high` came from reconnecting people after coverage gaps. On `linked`, reply latency fell to 776 ms at p95 from 1,639 ms on `high`. Even the earlier tracker crossed 95% on those detections.
+
+All 720 `linked` updates arrived within 960 ms of the newest contributing frame. Logging to Rerun took 909 ms end to end at p95, with a maximum of 1,037 ms. The viewer shows a delayed scene. If we instead compare the last emitted positions to where people and forklifts are **at that wall-clock instant**, IDF1 is 67.63% and 53.25%, respectively. We used no present-time forecast.
+
+#### Reproduce the live scores
 
 To re-score the [release benchmark](../../assets/shift03-release.zip) locally, use the same public labels as the fixed-wait comparison. Each folder includes the emitted tracks, timing summary, configuration, calibration centers and original score.
 
@@ -20,7 +48,7 @@ To re-score the [release benchmark](../../assets/shift03-release.zip) locally, u
 mkdir -p run
 curl -fL https://github.com/Erol444/warehouse-digital-twin/releases/download/v3.0.0/labbenchmark.zip -o run/labbenchmark.zip
 unzip -oq assets/shift03-release.zip -d run/release-results
-for profile in early fixed stress; do
+for profile in high linked early fixed stress; do
   dir="run/release-results/$profile"
   uv run --frozen python -m labbenchmark.score run/labbenchmark.zip --live "$dir"
 done

@@ -40,6 +40,19 @@ def hits(x, truck=False):
 
 
 class LiveTests(unittest.TestCase):
+    def test_weak_distant_person_needs_more_evidence(self):
+        tracker = LiveTracker(rig())
+        raw = LiveTracker(rig(), stabilize_people=False)
+        far = hits(23)[0]
+        far.score = 0.58
+        self.assertEqual(len(raw._project([far])[0]), 1)
+        self.assertEqual(tracker._project([far])[0], [])
+        near = hits(8)[0]
+        near.score = far.score
+        self.assertEqual(len(tracker._project([near])[0]), 1)
+        far.score = 0.91
+        self.assertEqual(len(tracker._project([far])[0]), 1)
+
     def test_forklift_floor_anchor(self):
         for weight in (0.0, 0.27, 0.75, 1.0):
             tracker = LiveTracker(rig(), forklift_anchor_weight=weight)
@@ -122,6 +135,67 @@ class LiveTests(unittest.TestCase):
                 hit.score = 0.65
                 tracks = tracker.update([hit], t)
                 self.assertEqual(len(tracks), int(enabled and t >= 0.45))
+
+    def test_short_walking_gap_requires_consistent_motion_and_strong_contact(self):
+        for x, score, expected in (
+            (5.25, 0.97, True),
+            (-2, 0.97, False),
+            (5.25, 0.49, False),
+        ):
+            with self.subTest(x=x, score=score):
+                tracker = LiveTracker(rig())
+                for j in range(12):
+                    paths = tracker.update(hits(j * 0.2), j / 6)
+                (worker,) = paths
+                self.assertEqual(tracker.update([], 3.9), [])
+                contact = hits(x)[0]
+                contact.score = score
+                tracks = tracker.update([contact], 11 / 6 + 2.5)
+                self.assertEqual(
+                    [p.identity for p in tracks], [worker.identity] if expected else []
+                )
+
+    def test_hidden_driver_is_reacquired_without_drawing_stale_occupant(self):
+        for missing, recover in ((8, True), (17, False)):
+            tracker = LiveTracker(rig())
+            for j in range(16):
+                group = hits(j * 0.25, truck=True) + hits(j * 0.25)
+                paths = tracker.update(group, j / 6)
+            (driver,) = [p for p in paths if not p.vehicle]
+            for j in range(1, 6 * missing):
+                paths = tracker.update(hits(3.75, truck=True), (15 + j) / 6)
+                self.assertTrue(any(p.vehicle for p in paths))
+                if j > 36:
+                    self.assertFalse(any(not p.vehicle for p in paths))
+            paths = tracker.update(hits(3.75, truck=True) + hits(3.75), 2.5 + missing)
+            self.assertEqual(any(p.identity == driver.identity for p in paths), recover)
+
+    def test_dormant_cab_does_not_claim_passing_worker(self):
+        tracker = LiveTracker(rig())
+        for j in range(16):
+            paths = tracker.update(hits(j * 0.25, truck=True) + hits(j * 0.25), j / 6)
+        (driver,) = [p for p in paths if not p.vehicle]
+        for j in range(16, 55):
+            tracker.update(hits(3.75, truck=True), j / 6)
+        stranger = hits(3.75)
+        for h in stranger:
+            h.descriptor = np.array([0.0, 1.0])
+        self.assertFalse(
+            any(
+                not p.vehicle
+                for p in tracker.update(hits(3.75, truck=True) + stranger, 55 / 6)
+            )
+        )
+        for j in range(56, 71):
+            paths = tracker.update(
+                hits(3.75, truck=True) + hits(6.75 - (j - 56) * 0.2), j / 6
+            )
+            if j == 60:
+                (walker,) = [p for p in paths if not p.vehicle]
+        self.assertNotEqual(driver.identity, walker.identity)
+        self.assertEqual(
+            [p.identity for p in paths if not p.vehicle], [walker.identity]
+        )
 
     def test_cab_requires_repeated_person_evidence(self):
         tracker = LiveTracker(rig())

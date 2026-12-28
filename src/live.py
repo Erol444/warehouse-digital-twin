@@ -586,6 +586,9 @@ def run(opts):
                 sources[name] = reader
         root.mkdir(exist_ok=True, parents=True)
         sessions = opts.sessions or (8 if len(sources) == 36 else 4)
+        high_quality = getattr(opts, "high_quality_uplink", False)
+        if high_quality and sessions != 8:
+            raise SystemExit("--high-quality-uplink requires eight sessions")
         if len(sources) > min(36, 18 * sessions):
             raise SystemExit(
                 "At most 18 cameras per publisher and 36 total. Increase --sessions or reduce the camera list."
@@ -624,6 +627,7 @@ def run(opts):
             for i in range(n)
         ]
         for sender in senders:
+            sender.high_quality_uplink = high_quality
             if sessions in (18, 36):
                 sender.split_columns(36 // sessions, opts.seconds)
             for lane in sender.lanes:

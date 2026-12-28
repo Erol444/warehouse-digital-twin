@@ -86,6 +86,11 @@ def arguments():
         help="Return integer box corners and joint arrays for a single cloud pose model.",
     )
     p.add_argument(
+        "--high-quality-uplink",
+        action="store_true",
+        help="Raise the compact eight-job H.264 limit from 850 to 1900 kbps per publisher.",
+    )
+    p.add_argument(
         "--cloud-tracker",
         action="store_true",
         help="Run ByteTrack in each pose branch and keep unmatched poses.",
@@ -308,6 +313,12 @@ def arguments():
         p.error(
             "--compact-pose requires --cloud-pose with one model and separate camera tiles"
         )
+    if args.high_quality_uplink and (
+        not args.compact_pose
+        or args.tracker_connector
+        or args.sessions not in (8, None)
+    ):
+        p.error("--high-quality-uplink requires --compact-pose and eight WHIP jobs")
     if args.tracker_connector and not args.cloud_tracker:
         p.error("--tracker-connector requires --cloud-tracker")
     if args.cloud_tracker and (
