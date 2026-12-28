@@ -6,7 +6,7 @@ Track people and forklifts across 36 overhead fisheye cameras. [Roboflow Cloud S
 
 The GIF shows the simulated warehouse in Camera Lab. The demo uses [Rerun](https://rerun.io/) to show the 3D floor and six annotated camera views side by side.
 
-[Quickstart](#run-the-recorded-warehouse-live) · [Model weights](#single-stage-cloud-keypoints) · [Use your own cameras](#switch-to-cctv-or-unifi-protect) · [Benchmark guide](src/labbenchmark/)
+[Quickstart](#run-the-recorded-warehouse-live) · [Model weights](#cloud-keypoint-models) · [Use your own cameras](#switch-to-cctv-or-unifi-protect) · [Benchmark guide](src/labbenchmark/)
 
 ## Tracking benchmarks
 
@@ -45,7 +45,7 @@ Run this local check first. It opens no cloud jobs.
 uv run --frozen warehouse --publisher-check --cloud-pose
 ```
 
-Use a Roboflow workspace with access to a compatible hosted keypoint model for people and forklifts. Set `POSE_MODEL_ID` to its project and version. The benchmark deployment is private. The [downloadable weights](#single-stage-cloud-keypoints) support local testing.
+Use a Roboflow workspace with access to a compatible hosted keypoint model for people and forklifts. Set `POSE_MODEL_ID` to its project and version. The benchmark deployment is private. The [downloadable weights](#cloud-keypoint-models) support local testing.
 
 **Cloud previews are metered**, including startup. The command below opens eight Small jobs for the full shift. See [pricing and limits](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming/pricing-and-limits).
 
@@ -63,18 +63,24 @@ Rerun opens automatically. Blue skeletons show people, amber landmarks show fork
 
 Each publisher embeds a frame index in its grid. The cloud workflow splits the grid into camera views and returns predictions with that index. The CPU projects ankle midpoints and forklift anchors through the calibrated lens onto the floor. The [tracker](src/labtrack/) combines observations from overlapping views and uses OSNet when a person appears, returns or needs an identity check.
 
-## Single-stage cloud keypoints
-
+<a id="single-stage-cloud-keypoints"></a>
 <a id="cloud-keypoints-for-people-and-forklifts"></a>
 
-We compared both RF-DETR Keypoint models on **1,314 shared labeled frames** across all 36 cameras. Floor-contact F1 measures how accurately each model locates the point used for 3D mapping. The tolerance is 10% of the longer side of each labeled box. Both input size and training duration changed.
+## Cloud keypoint models
 
-| Input | Epochs | Person contact F1 | Forklift contact F1 | Weights |
-| --- | ---: | ---: | ---: | --- |
-| 576 × 576 | 18 | 52.24% | 64.57% | [ONNX](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-576-onnx.zip) · [PyTorch](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-576-torch.zip) |
-| 768 × 768 | 40 | **66.03%** | **73.43%** | [ONNX](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-768-onnx.zip) · [PyTorch](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-768-torch.zip) |
+**RF-DETR Small + RF-Pose Small** scored highest on full poses. The detector finds each person or forklift, then RF-Pose estimates landmarks on each crop. **RF-DETR Keypoint 768** detects objects and landmarks in one pass. It was fastest in this test and gave the most accurate floor contacts for tracking.
 
-[Try a model on CPU](training/) · [Model checksums](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/SHA256SUMS) · [Full pose results](src/labbenchmark/#keypoint-accuracy-on-shared-frames) · [Two-stage models](training/#two-stage-fisheye-keypoints) · [Local pose models](src/pose/)
+| Pipeline | Person pose F1 | Forklift pose F1 | Person contact F1 | Forklift contact F1 | Cloud workflow latency |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RF-DETR Small + RF-Pose Small | **48.51%** | **69.92%** | 46.54% | 67.75% | 335 ms |
+| RF-DETR Keypoint 576 | 26.73% | 27.93% | 51.61% | 62.34% | 241 ms |
+| RF-DETR Keypoint 768 | 44.63% | 55.19% | **66.02%** | **72.64%** | **227 ms** |
+
+We scored the same 228 labeled frames from 31 cameras for all three models. For latency, we took the median workflow time for each of eight Small jobs over the full 36-camera shift, then the median across jobs. This includes inference and other cloud steps. Local tracking is timed separately.
+
+**Weights** · [Two-stage](training/#two-stage-fisheye-keypoints) · [576 ONNX](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-576-onnx.zip) · [576 PyTorch](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-576-torch.zip) · [768 ONNX](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-768-onnx.zip) · [768 PyTorch](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-768-torch.zip)
+
+[Try a model on CPU](training/) · [Model checksums](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/SHA256SUMS) · [Full-shift IDF1 and scoring details](src/labbenchmark/#keypoint-accuracy-on-shared-frames) · [Local pose models](src/pose/)
 
 ## Switch to CCTV or UniFi Protect
 

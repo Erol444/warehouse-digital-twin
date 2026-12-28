@@ -277,14 +277,43 @@ The archive contains JSON tracks, camera calibration, per-camera counts, video h
 
 ### Keypoint accuracy on shared frames
 
-The two single-stage runs returned predictions on 1,314 identical labeled camera frames across all 36 cameras. These frame-level F1 scores use the matching rule above. Identity scores in the [main table](../../#live-results-on-36-cameras) use the entire shift.
+The [three-model comparison](../../README.md#cloud-keypoint-models) uses the 228 labeled camera frames from 31 cameras returned by all three pipelines. The two-stage model led on full poses. The 768 model located the ankle midpoint and forklift anchor more accurately. The two-stage detector trained for 19 epochs and its pose head for 30. The single-stage models trained for 18 epochs at 576 px and 40 at 768 px.
+
+#### Full-shift tracking and workflow latency
+
+These archived runs used 384 px camera tiles, eight Small jobs and a 3 Hz CPU tracker. Each produced 360 updates. The [current 6 Hz tracking benchmark](../../README.md#live-results) uses different tracking settings.
+
+| Pipeline | People IDF1 / switches | Forklift IDF1 / switches | Matched FPS per camera | Cloud workflow | Source to tracker p50 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RF-DETR Small + RF-Pose Small | 78.61% / 17 | **98.59% / 0** | 3.69 | 335 ms | 878 ms |
+| RF-DETR Keypoint 576 | 90.01% / 15 | 91.48% / 2 | 6.29 | 241 ms | 884 ms |
+| RF-DETR Keypoint 768 | **94.56% / 3** | 91.08% / 1 | 6.53 | 227 ms | 889 ms |
+
+Cloud workflow time uses the service's `latencyMs` on matched replies. Each job reports its median as `cloud_ms`. We take the median across jobs, giving each job equal weight. This measures a workflow pass over multiple camera tiles. The archive has no separate timer for the GPU model call. Source-to-tracker latency includes the client's wait for camera results.
+
+After extracting the archive above, reproduce the workflow column from the repository root.
+
+```bash
+uv run --frozen python - <<'PYTHON'
+import json
+from pathlib import Path
+from statistics import median
+
+for name in ("control8", "single8", "higher8"):
+    stats = json.loads(Path("run/v5", name, "live-stats.json").read_text())
+    times = [job["cloud_ms"] for job in stats["streams"].values()]
+    print(name, round(median(times)), "ms")
+PYTHON
+```
+
+#### Single-stage comparison
+
+Comparing only the single-stage models expands the shared sample to 1,314 frames across all 36 cameras. Compare F1 scores within the same sample. Both input size and training duration changed.
 
 | RF-DETR Keypoint | Person pose | Person contact | Forklift pose | Forklift contact |
 |---|---:|---:|---:|---:|
 | 576 | 25.40% | 52.24% | 32.61% | 64.57% |
 | 768 | 43.45% | 66.03% | 55.03% | 73.43% |
-
-The three-way overlap drops to 228 frames from 31 cameras. The archive also reports the larger pairwise comparisons. Compare models within the same intersection. The 768 run changed training duration and model input size together, so this comparison cannot isolate the effect of resolution.
 
 ## Compare detectors at 3 Hz
 
