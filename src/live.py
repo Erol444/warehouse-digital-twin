@@ -2,9 +2,11 @@
 
 import asyncio
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import astuple, dataclass, fields
 from functools import partial
 
 import cv2 as cv
@@ -23,6 +25,31 @@ from labinputs.cloudpose import observations
 from prepare import RUN
 from streams import RATE, Recording, Sender, run_streams
 from viewer import FEATURED
+
+
+@dataclass(slots=True)
+class _FusionTiming:
+    """Boundaries in seconds since publication began, recorded with WAREHOUSE_TRACE=1.
+
+    Frame includes the recording offset, as in live.jsonl. End is the exclusive
+    window end on the publisher's zero-based clock. Skipped windows have no
+    selection time, empty selections have no frame, and display runs in parallel.
+    """
+
+    frame: int | None = None
+    end: int | None = None
+    views: int = 0
+    select_s: float | None = None
+    submit_s: float | None = None
+    begin_s: float | None = None
+    detected_s: float | None = None
+    reid_start_s: float | None = None
+    reid_end_s: float | None = None
+    tracked_s: float | None = None
+    emitted_s: float | None = None
+    logged_s: float | None = None
+    display_start_s: float | None = None
+    display_end_s: float | None = None
 
 
 def _jpeg(image):
@@ -81,8 +108,11 @@ class Fusion:
         self.reid_embeddings = self.reid_batches = 0
         self.timings = []
         self.stages = []
+        self.trace = [] if os.getenv("WAREHOUSE_TRACE") == "1" else None
 
-    def annotate(self, t, tracks, images, groups):
+    def annotate(self, t, tracks, images, groups, timing, epoch):
+        if timing is not None:
+            timing.display_start_s = time.monotonic() - epoch
         # Encode the original images in parallel with pose inference.
         encoded = {
             c: self.jpeg.submit(_jpeg, images[c]) for c in self.shown if c in images
@@ -103,6 +133,9 @@ class Fusion:
         self.view.update(
             t, tracks, {c: f.result() for c, f in encoded.items()}, groups, poses
         )
+        if timing is not None:
+            # Rerun logging completed here. Screen presentation happens later.
+            timing.display_end_s = time.monotonic() - epoch
         self.refreshes += 1
 
     def detect(self, args):
@@ -113,9 +146,11 @@ class Fusion:
             )
         return self.detector.detect(*args, describe=False)
 
-    def update(self, index, items, epoch, fallback, render=True):
+    def update(self, index, items, epoch, fallback, render=True, timing=None):
         t = index / RATE
         begin = time.monotonic()
+        if timing is not None:
+            timing.begin_s = begin - epoch
         batch = [
             (name, self.rig[name], image, preds)
             for name, (_, image, preds) in items.items()
@@ -123,6 +158,8 @@ class Fusion:
         groups = dict(zip(items, self.local.map(self.detect, batch)))
         images = {name: v[1] for name, v in items.items()}
         detected = time.monotonic()
+        if timing is not None:
+            timing.detected_s = detected - epoch
         hits = [h for group in groups.values() for h in group]
         asynchronous = getattr(self.opts, "async_fusion", False)
         if asynchronous:
@@ -154,7 +191,11 @@ class Fusion:
             }
             for c in due:
                 self.described[c] = t
+        if timing is not None:
+            timing.reid_start_s = time.monotonic() - epoch
         self.detector.describe([images[c] for c in selected], selected.values())
+        if timing is not None:
+            timing.reid_end_s = time.monotonic() - epoch
         embedded = sum(
             h.descriptor is not None for group in selected.values() for h in group
         )
@@ -167,12 +208,18 @@ class Fusion:
         if asynchronous:
             emitted = len(tracks)
             tracks = bridge_tracks(self.tracker, tracks, t, self.opts.fusion_max_age_ms)
+        if timing is not None:
+            timing.tracked_s = time.monotonic() - epoch
         # A slow skeleton fit can skip a visualization tick, never hold up association.
         if render and (self.pending is None or self.pending.done()):
             if self.pending:
                 self.pending.result()
-            self.pending = self.display.submit(self.annotate, t, tracks, images, groups)
+            self.pending = self.display.submit(
+                self.annotate, t, tracks, images, groups, timing, epoch
+            )
         elapsed = time.monotonic() - epoch
+        if timing is not None:
+            timing.emitted_s = elapsed
         self.stages.append(
             np.diff([begin, detected, described, elapsed + epoch]) * 1000
         )
@@ -203,12 +250,23 @@ class Fusion:
             ]
         self.log.write(json.dumps(row, separators=(",", ":")) + "\n")
         self.rows.append(row)
+        if timing is not None:
+            timing.logged_s = time.monotonic() - epoch
 
     def close(self):
         self.log.close()
         self.local.shutdown()
         self.display.shutdown()
         self.jpeg.shutdown()
+        if self.trace is not None:
+            # Serialize only after display tasks finish. No image, job or ID data.
+            trace = dict(
+                columns=[field.name for field in fields(_FusionTiming)],
+                rows=[astuple(row) for row in self.trace],
+            )
+            (self.run_dir / "fusion-trace.json").write_text(
+                json.dumps(trace, separators=(",", ":"), allow_nan=False)
+            )
         self.view.close()
         if self.pending:
             self.pending.result()
@@ -289,7 +347,17 @@ def pose_window(senders, end, width):
     return max(v[0] for v in items.values()), items
 
 
-def pose_release(senders, end, width, now, wait_ms, grace_ms, grace_start):
+def pose_release(
+    senders,
+    end,
+    width,
+    now,
+    wait_ms,
+    grace_ms,
+    grace_start,
+    *,
+    release_when_ready=False,
+):
     """Decide when to close one source window without consuming any results.
 
     Lanes accept increasing frame tags only. Seeing a later interval means
@@ -300,6 +368,10 @@ def pose_release(senders, end, width, now, wait_ms, grace_ms, grace_start):
     if now < closed:
         return False, None
     if now >= closed + wait_ms / 1000:
+        return True, None
+    # Sender.last is the one-based high-water mark. No later accepted result
+    # can change this window once every sender reaches its final source frame.
+    if release_when_ready and senders and all(s.last >= end for s in senders):
         return True, None
     if grace_ms is None:
         return False, None
@@ -351,6 +423,7 @@ async def fuse(worker, pool, senders, epoch):
 
 async def _fuse(worker, pool, senders, epoch):
     opts = worker.opts
+    trace = getattr(worker, "trace", None)
     previous = -1
     waiting = None
     window = opts.pose_window if opts.cloud_pose else 0
@@ -388,7 +461,14 @@ async def _fuse(worker, pool, senders, epoch):
         if window:
             # Allow for network and GPU jitter, with a fixed wall-clock bound.
             ready, grace_start = pose_release(
-                senders, end, window, now, opts.pose_wait_ms, grace_ms, grace_start
+                senders,
+                end,
+                window,
+                now,
+                opts.pose_wait_ms,
+                grace_ms,
+                grace_start,
+                release_when_ready=getattr(opts, "release_when_ready", False),
             )
             if not ready:
                 await asyncio.sleep(0.004)
@@ -397,6 +477,10 @@ async def _fuse(worker, pool, senders, epoch):
                 old_end = end
                 end, render = catch_up(end, now, opts.pose_wait_ms, limit, window)
                 worker.skipped_windows += (end - old_end) // window
+                if trace is not None:
+                    trace.extend(
+                        _FusionTiming(end=i) for i in range(old_end, end, window)
+                    )
             batch = (
                 selection.take(senders, end, window)
                 if asynchronous
@@ -405,8 +489,11 @@ async def _fuse(worker, pool, senders, epoch):
             grace_start = None
             end += window
         else:
-            partial = waiting is not None and now - waiting >= 0.045
-            batch = synchronized(senders, previous, partial)
+            allow_partial = waiting is not None and now - waiting >= 0.045
+            batch = synchronized(senders, previous, allow_partial)
+        if trace is not None and (window or batch is not None):
+            timing = _FusionTiming(end=end - window if window else None, select_s=now)
+            trace.append(timing)
         if batch is None:
             await asyncio.sleep(0.004)
             continue
@@ -418,9 +505,15 @@ async def _fuse(worker, pool, senders, epoch):
             else []
         )
         previous = index
+        update = worker.update
+        if trace is not None:
+            timing.frame = index + opts.start * RATE
+            timing.views = len(items)
+            update = partial(update, timing=timing)
+            timing.submit_s = time.monotonic() - epoch
         await loop.run_in_executor(
             pool,
-            worker.update,
+            update,
             index + opts.start * RATE,
             items,
             epoch,
@@ -550,6 +643,10 @@ def run(opts):
         if opts.publisher_check:
             return asyncio.run(check_publishers(senders, opts.seconds))
         model = opts.model_id or provision(RUN, opts.deploy)
+        if os.environ.get("WAREHOUSE_TRACE") == "1":
+            from wiretrace import attach
+
+            attach(stack, root, senders)
         api = Cloud()
         api.inference_cap = getattr(opts, "inference_cap", RATE)
         api.stream_cells = getattr(opts, "stream_cells", None)
@@ -569,7 +666,9 @@ def run(opts):
         worker = pool.submit(Fusion, opts, rig, list(sources), root).result()
         stack.callback(lambda: pool.submit(worker.close).result())
         (root / "tracking-rig.json").write_text(json.dumps(rig))
-        (root / "tracks.json").unlink(missing_ok=True)
+        # Never combine an untraced run with timing files from a previous job.
+        for name in ("tracks.json", "stream-trace.json", "fusion-trace.json"):
+            (root / name).unlink(missing_ok=True)
         completed = False
         try:
             extra = {"bounded_seconds": opts.seconds} if bounded else {}
@@ -608,6 +707,7 @@ def run(opts):
                 pose_window=opts.pose_window if opts.cloud_pose else 0,
                 stabilize_people=getattr(opts, "stabilize_people", True),
                 async_fusion=getattr(opts, "async_fusion", False),
+                release_when_ready=getattr(opts, "release_when_ready", False),
                 fusion_max_age_ms=getattr(opts, "fusion_max_age_ms", None)
                 if getattr(opts, "async_fusion", False)
                 else None,

@@ -264,6 +264,9 @@ class Sender(VideoStreamTrack):
         self.service = []
         self.last_image = None
         self.encoder = None
+        self.protect_clock = None
+        self.encoding_live = None
+        self.probe = None
         self.decode = None
 
     def configure_pose_buffer(self, wait_ms, window):
@@ -295,8 +298,21 @@ class Sender(VideoStreamTrack):
                 self.lanes.append(lane)
 
     def prepare(self, n, live, pts):
+        start = time.monotonic()
         number = n + 1 if live else 0
-        if self.layout:
+        compact_pair = (
+            self.layout is None
+            and len(self.lanes) == 2
+            and self.cloud_pose
+            and all(
+                lane.compact_pose and not lane.tracker_connector for lane in self.lanes
+            )
+        )
+        if compact_pair and not live:
+            # Don't retransmit the entire warehouse while waiting for the last job
+            # to warm up. Only the clock reads this marker outside the live range.
+            canvas, _ = _grid([], self.grid, 0, paired=True)
+        elif self.layout:
             # Packed circles can overlap. Their masked writes must stay ordered.
             if n < self.limit:
                 run = self.decode.map if self.decode else map
@@ -318,7 +334,12 @@ class Sender(VideoStreamTrack):
         images = self.last_image
         # The canvas stays alive through encode. Avoid copying another ~4 MB per
         # packet into an intermediate BGR buffer before x264's YUV conversion.
+        pixels = time.monotonic()
         frame = VideoFrame.from_numpy_buffer(canvas, format="bgr24")
+        if compact_pair and self.encoding_live != live:
+            # No inter-frame dependency on the low-bandwidth warmup image.
+            self.encoder = None
+            self.encoding_live = live
         if self.encoder is None:
             codec = av.CodecContext.create("libx264", "w")
             codec.width, codec.height = frame.width, frame.height
@@ -335,10 +356,28 @@ class Sender(VideoStreamTrack):
                 "profile": "baseline",
                 "x264-params": "keyint=30:scenecut=0:repeat-headers=1",
             }
+            if compact_pair:
+                from uplink import configure
+
+                self.protect_clock = configure(codec)
             self.encoder = codec
         frame.pts = pts
         frame.time_base = self.encoder.time_base
+        if self.protect_clock is not None:
+            frame = self.protect_clock(frame)
+            if not live and self.count % 12 == 0:
+                frame.pict_type = av.video.frame.PictureType.I
         (packet,) = self.encoder.encode(frame)
+        if self.probe is not None:
+            self.probe.frame(
+                pts,
+                n if live else None,
+                self.epoch,
+                start,
+                pixels,
+                time.monotonic(),
+                packet.size,
+            )
         return packet, images
 
     async def recv(self):
@@ -526,7 +565,9 @@ async def subscribe(api, job, sender, *, poll=0.5):
                 open_timeout=8,
             ) as feed:
                 async for raw in feed:
+                    received = time.monotonic()
                     msg = orjson.loads(raw)
+                    parsed = time.monotonic()
                     if msg["type"] == "gap":
                         sender.gaps += msg["toSeq"] - msg["fromSeq"] + 1
                     if msg["type"] == "end":
@@ -534,6 +575,15 @@ async def subscribe(api, job, sender, *, poll=0.5):
                     if msg["type"] == "result" and msg["seq"] > last:
                         last = msg["seq"]
                         sender.accept(msg["result"])
+                        if getattr(sender, "probe", None) is not None:
+                            sender.probe.result(
+                                sender.probe_lane,
+                                msg,
+                                received,
+                                parsed,
+                                len(raw),
+                                getattr(feed, "latency", None),
+                            )
                         failures = 0
         except (OSError, TimeoutError, WebSocketException):
             pass

@@ -186,9 +186,22 @@ async def connect(pc, url, track, stack):
         raise RuntimeError("WHIP signaling failed") from None
     from ice_tcp import tcp_answer
 
+    probe = getattr(track, "probe", None)
+    if probe is not None:
+        probe.candidates = sorted(
+            {
+                line.split()[2].lower()
+                for line in r.text.splitlines()
+                if line.startswith("a=candidate:")
+                and len(line.split()) > 2
+                and line.split()[2].lower() in ("tcp", "udp")
+            }
+        )
     try:
-        answer = await stack.enter_async_context(tcp_answer(r.text))
+        answer = await stack.enter_async_context(tcp_answer(r.text, probe))
     except (RuntimeError, OSError):
+        if probe is not None:
+            probe.transport = "native"
         answer = r.text  # Native ICE-UDP when passive TCP is unavailable.
     await pc.setRemoteDescription(RTCSessionDescription(sdp=answer, type="answer"))
     for _ in range(150):

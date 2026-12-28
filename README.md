@@ -14,22 +14,19 @@ The warehouse twin streams 36 simulated fisheye cameras through eight Small [Rob
 
 ### Live results
 
-**Windowed cloud keypoints default to a three-second wait.** In this benchmark the client grouped replies by source frame and updated the twin at 6 Hz. [Run the benchmark configuration](#run-with-a-hosted-keypoint-model).
+**Early release is the default for async fusion.** As soon as every cloud job reaches the end of a five-frame window, the client can publish the update. The three-second timer is a fallback for slow jobs. [Run the hosted keypoint demo](#run-with-a-hosted-keypoint-model).
 
-| Wait | People IDF1 / switches | Forklift IDF1 / switches | Updates / 720 | Matched FPS per camera | Views per window | Delay p50 / p95 (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.8 s | 91.36% / 10 | 95.73% / 1 | 689 / 720 | 5.632 | 30.18 | 900 / 977 |
-| 2 s | 89.61% / 10 | 91.40% / 1 | 720 / 720 | 5.683 | 32.46 | 2089 / 2146 |
-| 3 s | 95.24% / 4 | 99.56% / 0 | 720 / 720 | 5.625 | 33.05 | 3078 / 3115 |
-| 10 s | 89.97% / 13 | 99.17% / 0 | 720 / 720 | 5.653 | 32.54 | 10080 / 10118 |
+| Live run | People IDF1 / switches | Forklift IDF1 / switches | Updates / 720 | Matched FPS per camera | Latency p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Early release | 90.65% / 11 | 99.46% / 0 | 720 | 5.99 | 703 / 1,113 ms |
+| Fixed 3 s wait | 75.00% / 31 | 96.57% / 0 | 661 | 5.47 | 3,066 / 3,144 ms |
+| Early release, live encoding under CPU load | 67.53% / 41 | 72.00% / 3 | 528 | 3.76 | 2,935 / 3,823 ms |
 
-Each row is a separate live run of the same two-minute Shift 03 at 30 FPS, with inference capped at 6 FPS per job. All cameras contributed. IDF1 compares tracks to the scene at the **video timestamp**. Delay measures the age of the newest observation when the client emitted the update. A buffered twin shows the past.
+We streamed the same two-minute Shift 03 at playback speed. Detection, Re-ID and tracking ran live. The first two runs used identical pre-encoded uploads. The CLI encodes as it reads, as in the last run, where host CPU averaged 99.5% and the publishers dropped frames. IDF1 compares each track to ground truth at video time. Latency runs from the newest contributing source frame to the emitted update.
 
-The 10 s run used a lower upload bitrate after [four interrupted attempts](src/labbenchmark/#how-far-apart-do-results-arrive). In the three-second run, rescoring without short gap estimates gave 94.50% people IDF1.
+The early run released 719 windows before the deadline. Checking those same replies against the fixed timer gave identical camera selections for all 720 updates. CPU load and cloud delivery varied across runs, so the score differences include more than scheduling.
 
-**Does waiting longer help?** On the [same replies from the 10 s run](src/labbenchmark/#same-replies-different-waits), a three-second deadline missed 21 updates. Five seconds restored every update. Ten seconds recovered more views and reduced ID switches, at the cost of a more delayed display. The separate live runs above include different delivery conditions.
-
-[Wall-clock scores and delivery timing](src/labbenchmark/#live-cloud-streaming) · [Scoring inputs (ZIP)](assets/shift03-buffers.zip) · [Score your own run](#score-your-run) · [Earlier 3 Hz and 6 Hz runs](src/labbenchmark/#earlier-3-hz-and-6-hz-runs)
+[Timing and scoring instructions](src/labbenchmark/#early-release) · [Scoring inputs (ZIP)](assets/shift03-release.zip) · [Earlier buffer comparison](src/labbenchmark/#fixed-wait-comparison) · [Score your own run](#score-your-run)
 
 ## Single-stage cloud keypoints
 
@@ -47,12 +44,12 @@ A single RF-DETR Keypoint model detects people and forklifts and predicts their 
 Complete the [preparation steps](#run-the-recorded-warehouse-live) below. Stop before the Nano deployment command. The publisher check uses local recordings and opens no cloud jobs. It tests decoding, resizing, QR timestamps and H.264 encoding. It exits with an error if any publisher falls below 28.5 FPS.
 
 ```bash
-uv run --frozen warehouse --publisher-check --cloud-pose --sessions 8 --seconds 10
+uv run --frozen warehouse --publisher-check --cloud-pose --compact-pose --sessions 8 --seconds 10
 ```
 
 Set `ROBOFLOW_API_KEY` and `POSE_MODEL_ID` for a compatible **hosted** keypoint model your workspace can access. The benchmark deployments are private. The downloadable files support local inference. The `--deploy` flag provisions Nano boxes only.
 
-The following command starts eight **metered** previews using the 6 Hz tracker. Remove `--no-viewer` to watch the delayed twin in Rerun.
+The following command starts eight **metered** previews using the 6 Hz tracker with early release. Remove `--no-viewer` to watch the delayed twin in Rerun.
 
 ```bash
 uv run --frozen warehouse --cloud-pose --model-id "${POSE_MODEL_ID:?Set POSE_MODEL_ID}" \
@@ -62,7 +59,23 @@ uv run --frozen warehouse --cloud-pose --model-id "${POSE_MODEL_ID:?Set POSE_MOD
   --fusion-max-age-ms 333 --no-viewer
 ```
 
-Use `--pose-wait-ms` to override the 3000 ms default for windowed cloud pose. Valid values are 0–10000. A longer wait retains more frames in memory and extends the final drain after playback. To try the separate present-time forecast, use `--pose-wait-ms 800 --forecast-hz 15`. Forecasts expire after 1.5 seconds. The Nano box pipeline and `--pose-window 0` use a separate synchronizer.
+Use `--pose-wait-ms` to override the 3000 ms maximum wait. Add `--no-release-when-ready` for the fixed timer. Valid values are 0–10000. A longer wait retains more frames in memory and extends the final drain after playback. To try the separate present-time forecast, use `--pose-wait-ms 800 --forecast-hz 15`. Forecasts expire after 1.5 seconds. The Nano box pipeline and `--pose-window 0` use a separate synchronizer.
+
+### Measure live latency
+
+The compact eight-job profile limits each paired publisher to 850 kbps of H.264 payload using a rate buffer. Short bursts, protocol overhead and retransmissions can raise the actual upload rate. The encoder preserves detail in the timestamp region and publishes a blank frame with a zero marker during warmup and drain.
+
+Set `WAREHOUSE_TRACE=1` before starting the command above. After shutdown, summarize the timing files without opening new jobs.
+
+```bash
+uv run --frozen python -m latency run
+```
+
+For a physical site use `run/site`. The output reports milliseconds and sample counts. The publisher clock starts when streaming begins. For recorded sources the reference is each scheduled video frame. For RTSP it measures from the host's sampling schedule, which excludes any delay inside the physical camera or its network feed.
+
+- `stream-trace.json` contains per-frame publisher times, TCP samples where available, and WebSocket results with source tags. On macOS the TCP acknowledgement estimate includes the polling interval. It establishes receipt by the TCP peer only.
+- `processor_frame_to_result` covers the service's frame-to-result interval, including workflow processing. `before_processor_excess` and `after_event_excess` estimate extra delay relative to each job's first percentile, to account for clock offsets. The service does not expose a separate GPU execution timer here. Stage percentiles cannot be added.
+- `fusion-trace.json` records selection, CPU stages, emission and Rerun logging. `last_used_reply_to_selection` measures waiting after the last reply used by an update. `source_to_update` uses the newest contributing frame. Logging ends before screen presentation.
 
 ### Worker tracking
 
@@ -76,7 +89,7 @@ Each tiled publisher embeds a source-frame index in the video. The client assign
 
 This aligns cloud replies to publisher time. The [RTSP reader](src/labinputs/) takes each camera’s latest decoded image. To align physical exposures, synchronize camera clocks and group frames by capture time before tiling.
 
-The client releases five-frame windows on a fixed timer. It needs at least one fresh camera to advance. The age limit applies to source timestamps relative to the last frame of the window, separately from the network wait. Each camera frame contributes at most once. For a late contact with a clear match, the tracker projects its position forward using the confirmed track’s velocity. To compare with fixed windows, omit both `--async-fusion` and `--fusion-max-age-ms`. Leave `--pose-grace-ms` unset in asynchronous mode.
+With `--async-fusion`, the client closes a five-frame window as soon as every job has reported its last frame or a later one. Accepted frame numbers increase within each job, so waiting longer cannot change a complete window. A slow job can hold the window open until the configured deadline. The client needs at least one fresh camera to advance. The age limit applies to source timestamps relative to the last frame of the window, separately from the network wait. Each camera frame contributes at most once. For a late contact with a clear match, the tracker projects its position forward using the confirmed track’s velocity. To compare with fixed windows, omit `--async-fusion` and `--fusion-max-age-ms`. Leave `--pose-grace-ms` unset in asynchronous mode.
 
 `run/live.jsonl` lists late cameras, original frame numbers and `bridged_ids`. These last IDs are temporary estimates during short gaps. They are flagged as inferred, expire at the age limit and never feed back into association, Re-ID or the separate display forecast. Inspect `async_stats` in `run/live-stats.json` for accepted, late, superseded, expired and duplicate camera observations.
 

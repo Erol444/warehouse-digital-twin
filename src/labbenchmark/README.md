@@ -2,11 +2,50 @@
 
 ## Live Cloud Streaming
 
-Each [live run](../../README.md#tracking-benchmarks) replayed the same 36 Shift 03 videos, starting at frame zero. Four pre-encoded H.264 publishers sent 384 px tiles. Eight Small jobs ran RF-DETR Keypoint 768. Only the source videos were encoded in advance. The CLI encodes during playback, so CPU usage and delivery can differ. All runs used identical camera calibration, a 6 Hz tracker, a 333 ms maximum observation age, event-based OSNet on CPU, worker stabilization and a forklift anchor weight of 0.75.
+### Early release
+
+The [latest results](../../README.md#live-results) use a 6 Hz CPU tracker, stabilized people tracking, event-based OSNet, a 333 ms source-age limit and a 0.75 forklift anchor weight. All eight Small jobs processed 384 px tiles with RF-DETR Keypoint 768. Each received 30 FPS input in the pre-encoded runs, capped at 6 FPS for inference. Each publisher used an 850 kbps H.264 limit.
+
+| Upload | Release | Host CPU, mean | Grid frames sent / 14,400 | Views per window | Rerun updates | Median wait after last used reply |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Pre-encoded | Early | 71.0% | 14,400 | 35.15 | 712 | 173 ms |
+| Pre-encoded | Fixed | 57.1% | 14,400 | 30.39 | 647 | 2,472 ms |
+| Live encoder under load | Early | 99.5% | 3,620 | 18.07 | 350 | 1,211 ms |
+
+All 36 cameras contributed in each run. Rerun logging can skip a render while the tracker continues. The fixed run included short CPU saturation spikes. The live encoder stress test covers the whole shift but missed most source frames. Recheck throughput on your own host before relying on a live site.
+
+To re-score the [release benchmark](../../assets/shift03-release.zip) locally, use the same public labels as the fixed-wait comparison. Each folder includes the emitted tracks, timing summary, configuration, calibration centers and original score.
+
+```bash
+mkdir -p run
+curl -fL https://github.com/Erol444/warehouse-digital-twin/releases/download/v3.0.0/labbenchmark.zip -o run/labbenchmark.zip
+unzip -oq assets/shift03-release.zip -d run/release-results
+for profile in early fixed stress; do
+  dir="run/release-results/$profile"
+  uv run --frozen python -m labbenchmark.score run/labbenchmark.zip --live "$dir"
+done
+```
+
+### Fixed wait comparison
+
+| Wait | People IDF1 / switches | Forklift IDF1 / switches | Updates / 720 | Matched FPS per camera | Views per window | Delay p50 / p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.8 s | 91.36% / 10 | 95.73% / 1 | 689 / 720 | 5.632 | 30.18 | 900 / 977 |
+| 2 s | 89.61% / 10 | 91.40% / 1 | 720 / 720 | 5.683 | 32.46 | 2089 / 2146 |
+| 3 s | 95.24% / 4 | 99.56% / 0 | 720 / 720 | 5.625 | 33.05 | 3078 / 3115 |
+| 10 s | 89.97% / 13 | 99.17% / 0 | 720 / 720 | 5.653 | 32.54 | 10080 / 10118 |
+
+Each row is a separate live run of the same two-minute Shift 03 at 30 FPS, with inference capped at 6 FPS per job. All cameras contributed. IDF1 compares tracks to the scene at the **video timestamp**. Delay measures the age of the newest observation when the client emitted the update. A buffered twin shows the past.
+
+The 10 s run used a lower upload bitrate after [four interrupted attempts](#how-far-apart-do-results-arrive). In the three-second run, rescoring without short gap estimates gave 94.50% people IDF1.
+
+**Does waiting longer help?** On the [same replies from the 10 s run](#same-replies-different-waits), a three-second deadline missed 21 updates. Five seconds restored every update. Ten seconds recovered more views and reduced ID switches, at the cost of a more delayed display. The separate live runs above include different delivery conditions.
+
+Each fixed-wait run replayed the same 36 Shift 03 videos, starting at frame zero. Four pre-encoded H.264 publishers sent 384 px tiles. Eight Small jobs ran RF-DETR Keypoint 768. Only the source videos were encoded in advance. The CLI encodes during playback, so CPU usage and delivery can differ. All runs used identical camera calibration, a 6 Hz tracker, a 333 ms maximum observation age, event-based OSNet on CPU, worker stabilization and a forklift anchor weight of 0.75.
 
 ### Video time and wall time
 
-The main table scores each update at its source time. The first two score columns below compare the latest available output to the scene **at the time of display**. The evaluator samples at 6 Hz and uses a one-meter matching radius. It treats an output older than half a second since emission as missing. Wall time ends at 120 seconds. Source-time scoring includes the final drain. The separate forecast was off.
+The fixed-wait table scores each update at its source time. The first two score columns below compare the latest available output to the scene **at the time of display**. The evaluator samples at 6 Hz and uses a one-meter matching radius. It treats an output older than half a second since emission as missing. Wall time ends at 120 seconds. Source-time scoring includes the final drain. The separate forecast was off.
 
 | Wait | People now / switches | Forklifts now / switches | People at video time, excluding gap estimates / switches | Expired views | Host CPU | Other traffic down / up (Mbps) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

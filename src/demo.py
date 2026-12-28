@@ -124,7 +124,14 @@ def arguments():
         help="Release a closed window as soon as every stream group has responded. "
         "With at least four groups, wait this many ms for the last one. "
         "Set equal to --pose-wait-ms to require all groups until the deadline. "
-        "Omit for the original fixed wait.",
+        "Only for fixed-window fusion.",
+    )
+    p.add_argument(
+        "--release-when-ready",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Release an async window when every job reaches its final frame "
+        "(default with --async-fusion). Use --no-release-when-ready for a fixed timer.",
     )
     p.add_argument(
         "--async-fusion",
@@ -233,6 +240,10 @@ def arguments():
         p.error(
             "--publisher-check only supports the demo recordings without deployment or reconstruction"
         )
+    if args.release_when_ready is None:
+        args.release_when_ready = args.async_fusion
+    elif args.release_when_ready and not args.async_fusion:
+        p.error("--release-when-ready requires --async-fusion")
     if args.async_fusion and (
         not args.cloud_pose or args.pose_window != 5 or args.pose_grace_ms is not None
     ):
@@ -284,7 +295,7 @@ def arguments():
         )
     if args.forecast_hz and (not args.live or args.publisher_check):
         p.error("--forecast-hz requires live tracking")
-    if args.forecast_hz and args.pose_wait_ms >= 1500:
+    if args.forecast_hz and args.pose_wait_ms >= 1500 and not args.release_when_ready:
         print(
             "Warning: present-time forecasts expire at 1.5 seconds. "
             "With a long pose wait, forecast.jsonl may contain no tracks. "

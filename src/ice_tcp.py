@@ -11,12 +11,15 @@ class Framing(asyncio.DatagramProtocol):
     def connection_made(self, transport):
         self.transport = transport
         self.addr = None
+        self.probe = None
 
     def datagram_received(self, data, addr):
         if self.addr is None:
             self.addr = addr
         if self.addr == addr:
             self.writer.write(len(data).to_bytes(2, "big") + data)
+            if self.probe is not None:
+                self.probe.sent(data, self.writer)
 
     async def read(self, reader):
         while True:
@@ -27,7 +30,7 @@ class Framing(asyncio.DatagramProtocol):
 
 
 @contextlib.asynccontextmanager
-async def tcp_answer(sdp):
+async def tcp_answer(sdp, probe=None):
     candidates = [
         line.split()
         for line in sdp.splitlines()
@@ -47,6 +50,10 @@ async def tcp_answer(sdp):
         Framing, local_addr=("127.0.0.1", 0)
     )
     framing.writer = writer
+    if probe is not None:
+        framing.probe = probe
+        probe.transport = "tcp"
+        probe.task = asyncio.create_task(probe.poll(writer))
     task = asyncio.create_task(framing.read(reader))
     try:
         port = transport.get_extra_info("sockname")[1]
@@ -61,6 +68,9 @@ async def tcp_answer(sdp):
         )
         yield "\r\n".join(lines) + "\r\n"
     finally:
+        if probe is not None:
+            probe.task.cancel()
+            await asyncio.gather(probe.task, return_exceptions=True)
         task.cancel()
         with contextlib.suppress(
             asyncio.CancelledError, asyncio.IncompleteReadError, ConnectionError
