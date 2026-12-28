@@ -354,6 +354,10 @@ async def _fuse(worker, pool, senders, epoch):
     previous = -1
     waiting = None
     window = opts.pose_window if opts.cloud_pose else 0
+    # The final window closes when capture ends. Give it the same response
+    # budget as other windows, plus room for a late scheduler wake-up.
+    limit = opts.seconds * RATE
+    drain = max(1.0, opts.pose_wait_ms / 1000 + 0.2) if window else 1.0
     asynchronous = getattr(opts, "async_fusion", False)
     if asynchronous:
         selection = AsyncFusion(opts.fusion_max_age_ms, rate=RATE)
@@ -363,9 +367,9 @@ async def _fuse(worker, pool, senders, epoch):
     grace_ms = getattr(opts, "pose_grace_ms", None)
     report = 0
     loop = asyncio.get_running_loop()
-    while True:
+    while not window or end <= limit:
         now = time.monotonic() - epoch
-        if now >= opts.seconds + 1:
+        if now >= opts.seconds + drain:
             break
         if now >= report:
             print(
@@ -373,7 +377,10 @@ async def _fuse(worker, pool, senders, epoch):
                 flush=True,
             )
             report = now + 5
-        if now > 10 and max(s.last for s in senders) < (now - 10) * RATE:
+        # After capture stops no stream can advance beyond the final frame.
+        # Keep draining replies without mistaking the wait for a dead stream.
+        source_now = min(now, opts.seconds)
+        if source_now > 10 and max(s.last for s in senders) < (source_now - 10) * RATE:
             raise RuntimeError("No fresh cloud results for 10 seconds")
         if waiting is None and any(s.results for s in senders):
             waiting = now
@@ -383,14 +390,12 @@ async def _fuse(worker, pool, senders, epoch):
             ready, grace_start = pose_release(
                 senders, end, window, now, opts.pose_wait_ms, grace_ms, grace_start
             )
-            if end > opts.seconds * RATE or not ready:
+            if not ready:
                 await asyncio.sleep(0.004)
                 continue
             if asynchronous or window == 2 or (window == 5 and grace_ms is not None):
                 old_end = end
-                end, render = catch_up(
-                    end, now, opts.pose_wait_ms, opts.seconds * RATE, window
-                )
+                end, render = catch_up(end, now, opts.pose_wait_ms, limit, window)
                 worker.skipped_windows += (end - old_end) // window
             batch = (
                 selection.take(senders, end, window)
@@ -529,6 +534,8 @@ def run(opts):
             if sessions in (18, 36):
                 sender.split_columns(36 // sessions, opts.seconds)
             for lane in sender.lanes:
+                if opts.cloud_pose and opts.pose_window:
+                    lane.configure_pose_buffer(opts.pose_wait_ms, opts.pose_window)
                 lane.forklift_model_id = opts.forklift_model_id
                 lane.cloud_tracker = getattr(opts, "cloud_tracker", False)
                 lane.compact_pose = getattr(opts, "compact_pose", False)

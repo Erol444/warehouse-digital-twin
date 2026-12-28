@@ -36,8 +36,11 @@ class PackingTests(unittest.TestCase):
             self.assertEqual(
                 (opt.pose_wait_ms, opt.pose_window, opt.pose_diameter), (450, 5, 341)
             )
+        with patch.object(sys, "argv", cmd):
+            self.assertEqual(arguments().pose_wait_ms, 3000)
         for args in (
-            ["--pose-wait-ms", "801"],
+            ["--pose-wait-ms", "-1"],
+            ["--pose-wait-ms", "10001"],
             ["--pose-window", "0", "--pose-wait-ms", "400"],
             ["--sessions", "8", "--pose-diameter", "512"],
             ["--sessions", "3", "--pose-diameter", "640"],

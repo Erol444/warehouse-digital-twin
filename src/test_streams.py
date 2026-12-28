@@ -243,6 +243,28 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(lane.results[0][0], 2)
         self.assertEqual(lane.results[-1][0], 49)
 
+    def test_delayed_poses_retain_images_and_results_for_full_window(self):
+        lane = Sender({"F00": None}, 12, cloud_pose=True)
+        lane.configure_pose_buffer(10000, 15)
+        lane.epoch = 0
+        frames = 10 * RATE + 15
+
+        async def publish():
+            for frame in range(frames):
+                with patch("streams.time", monotonic=lambda: frame / RATE):
+                    await lane.recv()
+
+        image = object()
+        with patch.object(lane, "prepare", return_value=(object(), {"F00": image})):
+            asyncio.run(publish())
+        self.assertEqual(len(lane.recent), frames)
+        with patch.object(lane, "unpack", return_value={"F00": []}):
+            for tag in range(1, frames + 1):
+                lane.accept(event(f"{tag:08}"))
+        self.assertEqual(lane.stats()["result_evictions"], 0)
+        self.assertEqual(len(lane.results), frames)
+        self.assertFalse(lane.recent)
+
     def test_match_tag_once_and_ignore_missing_images(self):
         sender = Sender({"F00": None, "F02": None}, 1)
         sender.accept(event("00000000"))

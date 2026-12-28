@@ -2,13 +2,70 @@
 
 ## Live Cloud Streaming
 
-The [live benchmark](../../README.md#tracking-benchmarks) used the continuous Shift 03 recording, the same calibration and four identical pre-encoded H.264 streams for both runs. Each stream carried two rows of 384 px camera tiles. One Small job processed each row of four or five cameras. Only the video was pre-encoded. The standard CLI encodes as it reads. Its publisher layout and local CPU demand can differ.
+Each [live run](../../README.md#tracking-benchmarks) replayed the same 36 Shift 03 videos, starting at frame zero. Four pre-encoded H.264 publishers sent 384 px tiles. Eight Small jobs ran RF-DETR Keypoint 768. Only the source videos were encoded in advance. The CLI encodes during playback, so CPU usage and delivery can differ. All runs used identical camera calibration, a 6 Hz tracker, a 333 ms maximum observation age, event-based OSNet on CPU, worker stabilization and a forklift anchor weight of 0.75.
+
+### Video time and wall time
+
+The main table scores each update at its source time. The first two score columns below compare the latest available output to the scene **at the time of display**. The evaluator samples at 6 Hz and uses a one-meter matching radius. It treats an output older than half a second since emission as missing. Wall time ends at 120 seconds. Source-time scoring includes the final drain. The separate forecast was off.
+
+| Wait | People now / switches | Forklifts now / switches | People at video time, excluding gap estimates / switches | Expired views | Host CPU | Other traffic down / up (Mbps) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.8 s | 54.29% / 38 | 41.99% / 1 | 90.36% / 10 | 1913 | 68.0% | 0.05 / 0.03 |
+| 2 s | 44.14% / 48 | 22.29% / 1 | 89.28% / 10 | 824 | 58.4% | 0.15 / 0.28 |
+| 3 s | 43.98% / 39 | 14.99% / 0 | 94.50% / 4 | 88 | 39.8% | 1.30 / 0.34 |
+
+The third score column excludes temporary estimates across short gaps. Expired views arrived outside the tracker's source-age allowance. Host CPU is the mean across the whole machine. Other traffic estimates exclude the benchmark process tree. All runs started after a quiet preflight check. Host load varied during playback.
+
+### Same replies, different waits
+
+We saved matched cloud replies and their arrival times. Replaying the original scheduling decisions reproduced all emitted track IDs, positions and scores. We then used fixed deadlines, allowing only replies received by each deadline. This removes local scheduling jitter, so a replay may differ from its live run at the same wait. Compare rows with the same **live wait** to isolate the effect of buffering. These are offline diagnostics. They cannot restore replies missing from the recording.
+
+| Live wait | Replay wait | People IDF1 / switches | Forklift IDF1 / switches | Views per window | Expired views |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.8 s | 0.8 s | 90.06% / 11 | 95.52% / 1 | 30.26 | 1923 |
+| 0.8 s | 2 s | 93.66% / 7 | 91.13% / 2 | 32.66 | 351 |
+| 0.8 s | 3 s | 93.66% / 7 | 91.13% / 2 | 33.08 | 64 |
+| 2 s | 0.8 s | 83.91% / 19 | 75.44% / 3 | 30.08 | 2345 |
+| 2 s | 2 s | 89.61% / 10 | 91.40% / 1 | 32.45 | 828 |
+| 2 s | 3 s | 90.78% / 9 | 91.62% / 1 | 32.97 | 429 |
+| 3 s | 0.8 s | 88.58% / 19 | 99.42% / 0 | 30.96 | 1393 |
+| 3 s | 2 s | 92.64% / 7 | 99.56% / 0 | 32.81 | 240 |
+| 3 s | 3 s | 95.24% / 4 | 99.56% / 0 | 33.05 | 88 |
+
+### Verify the buffer benchmark
+
+The [archive](../../assets/shift03-buffers.zip) includes numeric tracks, camera centers, per-camera coverage, timing, frame indices, input hashes, scores and paired replay metrics. Each row of `arrival-times.json` contains the camera group, zero-based frame index, local receipt time in seconds since streaming began and workflow latency in milliseconds when available. The shorter runs logged matched replies only and retained four seconds of source frames.
+
+From the repository root, re-score the saved live tracks locally with the public reference labels.
+
+```bash
+mkdir -p run
+curl -fL https://github.com/Erol444/warehouse-digital-twin/releases/download/v3.0.0/labbenchmark.zip -o run/labbenchmark.zip
+unzip -oq assets/shift03-buffers.zip -d run/buffer-results
+for ms in 800 2000 3000; do
+  dir="run/buffer-results/wait-$ms"
+  uv run --frozen python -m labbenchmark.score run/labbenchmark.zip \
+    --live "$dir" --json "$dir/rescored.json"
+  diff "$dir/score.json" "$dir/rescored.json"
+done
+```
+
+## Earlier 3 Hz and 6 Hz runs
+
+| Fusion | People IDF1 / switches | Forklifts IDF1 / switches | Updates / scheduled | FPS per camera | Views per window | Delay p50 / p95 |
+|---|---:|---:|---:|---:|---:|---:|
+| 3 Hz fixed | 85.33% / 47 | 90.78% / 7 | 342 / 360 | 5.33 | 29.3 | 894 / 975 ms |
+| 6 Hz async | 93.17% / 9 | 96.39% / 1 | 720 / 720 | 5.88 | 34.2 | 872 / 901 ms |
+
+[Per-camera delivery](live.csv) · [Earlier scoring inputs](../../assets/shift03-live.zip)
+
+The earlier comparison used the continuous Shift 03 recording, the same calibration and four identical pre-encoded H.264 streams for both runs. Each stream carried two rows of 384 px camera tiles. One Small job processed each row of four or five cameras. Only the video was pre-encoded. The standard CLI encodes as it reads. Its publisher layout and local CPU demand can differ.
 
 We started each run after a 25-second check for at least 70% idle CPU and low network activity. The 768 px model processed both classes in the cloud. The CPU client projected floor contacts, associated detections and ran warehouse OSNet x1.0 on selected person crops. The event policy allowed two views and two crops per view per update. Both runs used worker stabilization and a forklift floor anchor weight of 0.75. Rerun recorded the live output headlessly.
 
 ### What was available at the time?
 
-The main table aligns tracks to source frames. This table compares the most recently **emitted** track state with the scene at that instant. A worker can move while a response travels back from the cloud. That movement counts against wall-clock accuracy even when the source-frame match was correct.
+The earlier 3 Hz and 6 Hz runs both used an 800 ms wait. This table compares the most recently **emitted** track state with the scene at that instant. A worker can move while a response travels back from the cloud. That movement counts against wall-clock accuracy even when the source-frame match was correct.
 
 | Fusion | Wall-clock people IDF1 / switches | Wall-clock forklifts IDF1 / switches | Mean client CPU cores | OSNet embeddings |
 |---|---:|---:|---:|---:|

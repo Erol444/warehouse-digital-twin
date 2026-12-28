@@ -45,6 +45,8 @@ class AsyncFusionTests(unittest.TestCase):
         self.assertFalse(options(*WINDOW).async_fusion)
         args = (*WINDOW, "--async-fusion")
         self.assertEqual(options(*args).fusion_max_age_ms, 333)
+        self.assertEqual(options(*args).pose_wait_ms, 3000)
+        self.assertEqual(options("--cloud-pose", "--pose-window", "0").pose_wait_ms, 0)
         for age in (167, 1000):
             opts = options(*args, "--fusion-max-age-ms", str(age))
             self.assertEqual(opts.fusion_max_age_ms, age)
@@ -106,6 +108,39 @@ class AsyncFusionTests(unittest.TestCase):
         self.assertEqual(index, 12)
         self.assertEqual({k: v[0] for k, v in views.items()}, {"F01": 5, "F02": 12})
 
+    def test_full_final_window_survives_long_pose_wait(self):
+        for wait in (800, 2000, 3000, 10000):
+            opts = options(
+                *WINDOW,
+                "--async-fusion",
+                "--seconds",
+                "12",
+                "--pose-wait-ms",
+                str(wait),
+            )
+            sender = lane(*(reply(i, "F00") for i in range(4, 355, 5)))
+            sender.last = 355
+            emitted = []
+
+            def update(index, *unused):
+                emitted.append(index)
+                if index == 354:
+                    # The last reply arrives during drain, after publication ends.
+                    sender.results.append(reply(359, "F00"))
+                    sender.last = 360
+
+            worker = SimpleNamespace(
+                opts=opts, rows=emitted, update=update, skipped_windows=0
+            )
+            clock = iter(wait / 1000 + n / 6 + 0.01 for n in range(1, 73))
+            with (
+                self.subTest(wait=wait),
+                patch("live.time", SimpleNamespace(monotonic=lambda: next(clock))),
+                ThreadPoolExecutor(1) as pool,
+            ):
+                asyncio.run(_fuse(worker, pool, [sender], 0))
+            self.assertEqual(emitted, list(range(4, 360, 5)))
+
     def test_stalled_async_loop_discards_backlog_and_recovers(self):
         opts = options(*WINDOW, "--async-fusion", "--seconds", "2")
         sender = lane(*(reply(i, "F00") for i in range(4, 60, 5)))
@@ -117,7 +152,8 @@ class AsyncFusionTests(unittest.TestCase):
         worker = SimpleNamespace(
             opts=opts, rows=emitted, update=update, skipped_windows=0
         )
-        clock = iter([1.81, 1.82, 3.1])
+        wait = opts.pose_wait_ms / 1000
+        clock = iter([wait + 1.01, wait + 1.02, wait + 2.3])
         with (
             patch("live.time", SimpleNamespace(monotonic=lambda: next(clock))),
             ThreadPoolExecutor(1) as pool,
@@ -142,7 +178,8 @@ class AsyncFusionTests(unittest.TestCase):
                 opts=opts, rows=emitted, update=update, skipped_windows=0
             )
             # Advance just past each fixed deadline, then past the drain.
-            clock = iter([0.81 + n / 6 for n in range(1, 7)] + [2.1])
+            wait = opts.pose_wait_ms / 1000
+            clock = iter([wait + 0.01 + n / 6 for n in range(1, 7)] + [wait + 1.3])
             with (
                 patch("live.time", SimpleNamespace(monotonic=lambda: next(clock))),
                 ThreadPoolExecutor(1) as pool,

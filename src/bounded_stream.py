@@ -97,9 +97,9 @@ class Guard:
             self.send("heartbeat", None)
             await asyncio.sleep(3)
 
-    def measuring(self, epoch):
-        # The consumer drains results for one second. Allow a short cancel grace.
-        self.deadline = epoch + self.seconds + 6
+    def measuring(self, epoch, wait=0):
+        # Include the final pose window's drain and a short cancellation grace.
+        self.deadline = epoch + self.seconds + max(6, wait + 3)
         self.send("deadline", self.deadline)
 
 

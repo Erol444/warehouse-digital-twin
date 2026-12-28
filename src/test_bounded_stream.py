@@ -188,7 +188,7 @@ class RegisteredTests(unittest.IsolatedAsyncioTestCase):
 
         async def consume(lanes, epoch):
             self.assertEqual(open_jobs, [guard] * 18)
-            guard.measuring.assert_called_once_with(epoch)
+            guard.measuring.assert_called_once_with(epoch, 10)
 
         with (
             patch("rtsp_relay.registered_sources", registered),
@@ -198,8 +198,10 @@ class RegisteredTests(unittest.IsolatedAsyncioTestCase):
             guard = watchdog.return_value.__enter__.return_value
             guard.seconds = 2
             guard.keep_alive = lambda: asyncio.sleep(10)
-            await streams.run_streams(
-                api, "demo", publishers(18), consume, bounded_seconds=2
-            )
+            senders = publishers(18)
+            for sender in senders:
+                for lane in sender.lanes:
+                    lane.configure_pose_buffer(10000, 5)
+            await streams.run_streams(api, "demo", senders, consume, bounded_seconds=2)
             self.assertFalse(open_jobs)
             watchdog.return_value.__exit__.assert_called_once()

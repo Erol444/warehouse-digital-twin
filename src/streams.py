@@ -246,12 +246,13 @@ class Sender(VideoStreamTrack):
         self.next = 0
         self.count = 0
         self.recent = OrderedDict()
+        self.pose_wait_ms = 0
+        self.recent_limit = 90 if cloud_pose else 45
         self.ready = asyncio.Event()
         self.last_tag_at = None
         self.replacements = 0
         self.sent = self.received = self.missing = self.responses = 0
         self.latest = None
-        # Buffer up to the full cloud pose wait plus a window and scheduling jitter.
         self.results = deque(maxlen=48 if cloud_pose else 10)
         self.result_evictions = 0
         self.raw = deque(maxlen=24)
@@ -264,6 +265,15 @@ class Sender(VideoStreamTrack):
         self.last_image = None
         self.encoder = None
         self.decode = None
+
+    def configure_pose_buffer(self, wait_ms, window):
+        # Retain both unreturned camera frames and returned poses through the
+        # deadline, including a full source window and 300 ms of scheduling slack.
+        self.pose_wait_ms = wait_ms
+        capacity = (wait_ms * RATE + 999) // 1000 + window + 9
+        self.recent_limit = max(self.recent_limit, capacity)
+        if capacity > self.results.maxlen:
+            self.results = deque(self.results, maxlen=capacity)
 
     def split_columns(self, cameras_per_job, seconds):
         """Assign one vertical pair or a single tile to each cloud job."""
@@ -361,7 +371,7 @@ class Sender(VideoStreamTrack):
                     if not lane.cloud_pose:
                         lane.raw.append((n, subset))
                     lane.recent[n + 1] = subset
-                    while len(lane.recent) > (90 if lane.cloud_pose else 45):
+                    while len(lane.recent) > lane.recent_limit:
                         lane.recent.popitem(last=False)
             if self.epoch is not None and now >= self.epoch:
                 self.next = n + 1
@@ -741,14 +751,16 @@ async def _run_jobs(api, model, senders, consume, size, lanes, ids, warmup, guar
             await asyncio.sleep(0.25)
         epoch = time.monotonic() + 0.1
         if guard is not None:
-            guard.measuring(epoch)
+            wait = max(lane.pose_wait_ms for lane in lanes) / 1000
+            guard.measuring(epoch, wait)
         for s in [*senders, *lanes]:
             s.epoch = epoch
         consumer = asyncio.create_task(consume(lanes, epoch))
         tasks.append(consumer)
         done, _ = await asyncio.wait(
             tasks,
-            timeout=guard.seconds + 2 if guard is not None else None,
+            # Leave time for cancellation before the independent watchdog.
+            timeout=guard.seconds + wait + 2 if guard is not None else None,
             return_when=asyncio.FIRST_COMPLETED,
         )
         if not done:

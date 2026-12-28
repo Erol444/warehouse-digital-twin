@@ -114,8 +114,9 @@ def arguments():
     p.add_argument(
         "--pose-wait-ms",
         type=int,
-        default=800,
-        help="Maximum wait after a cloud pose fusion window ends, in milliseconds (0-800).",
+        help="Maximum wait after a cloud pose fusion window ends, in milliseconds "
+        "(0-10000, default 3000). Fixed waits of 1500 ms or more outlast the "
+        "present-time forecast.",
     )
     p.add_argument(
         "--pose-grace-ms",
@@ -244,8 +245,12 @@ def arguments():
         p.error(
             "--fusion-max-age-ms requires --async-fusion and a value from 167 to 1000"
         )
-    if not 0 <= args.pose_wait_ms <= 800:
-        p.error("--pose-wait-ms must be between 0 and 800")
+    if args.pose_wait_ms is None:
+        args.pose_wait_ms = 3000 if args.cloud_pose and args.pose_window else 0
+    elif not (args.cloud_pose and args.pose_window):
+        p.error("--pose-wait-ms requires --cloud-pose and a positive --pose-window")
+    elif not 0 <= args.pose_wait_ms <= 10_000:
+        p.error("--pose-wait-ms must be between 0 and 10000")
     if args.pose_grace_ms is not None and not (
         args.cloud_pose
         and args.pose_window
@@ -254,8 +259,6 @@ def arguments():
         p.error(
             "--pose-grace-ms requires windowed cloud pose and 0 <= grace <= --pose-wait-ms"
         )
-    if args.pose_wait_ms != 800 and not (args.cloud_pose and args.pose_window):
-        p.error("--pose-wait-ms requires --cloud-pose and a positive --pose-window")
     if args.sessions in (18, 36) and not args.cloud_pose:
         p.error("18 and 36 sessions require --cloud-pose and all 36 cameras")
     if args.pose_diameter is not None:
@@ -281,6 +284,13 @@ def arguments():
         )
     if args.forecast_hz and (not args.live or args.publisher_check):
         p.error("--forecast-hz requires live tracking")
+    if args.forecast_hz and args.pose_wait_ms >= 1500:
+        print(
+            "Warning: present-time forecasts expire at 1.5 seconds. "
+            "With a long pose wait, forecast.jsonl may contain no tracks. "
+            "Use live.jsonl for the buffered results.",
+            file=sys.stderr,
+        )
     if args.compact_pose and (
         not args.cloud_pose or args.pose_diameter or args.forklift_model_id
     ):
