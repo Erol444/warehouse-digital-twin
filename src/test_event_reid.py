@@ -83,7 +83,7 @@ class PolicyTests(unittest.TestCase):
             "cpu",
             "--no-viewer",
         ]
-        for extra, expected in (([], 4), (["--reid-policy", "events"], 1)):
+        for extra, expected in ((["--reid-policy", "periodic"], 4), ([], 1)):
             with (
                 patch.object(sys, "argv", cli + extra),
                 patch("live.LiveView"),
@@ -105,7 +105,7 @@ class PolicyTests(unittest.TestCase):
                             [],
                         )
                     self.assertEqual(fusion.reid_embeddings, expected)
-                    self.assertEqual(fusion.reid_batches, 1 if extra else 2)
+                    self.assertEqual(fusion.reid_batches, 2 if extra else 1)
                     self.assertEqual(len(fusion.rows[-1]["tracks"]), 1)
                 finally:
                     fusion.close()

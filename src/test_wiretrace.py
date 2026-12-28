@@ -61,8 +61,8 @@ class WireTests(unittest.TestCase):
         args = (*WINDOW, "--async-fusion")
         self.assertTrue(options(*args).release_when_ready)
         self.assertFalse(options(*args, "--no-release-when-ready").release_when_ready)
-        self.assertEqual(options(*args).pose_wait_ms, 3000)
-        self.assertFalse(options(*WINDOW).release_when_ready)
+        self.assertEqual(options(*args).pose_wait_ms, 750)
+        self.assertFalse(options(*WINDOW, "--no-async-fusion").release_when_ready)
         self.assertFalse(options().release_when_ready)
 
     def test_release_does_not_preempt_stragglers(self):
@@ -85,4 +85,4 @@ class WireTests(unittest.TestCase):
             ).release_when_ready
         )
         with self.assertRaises(SystemExit):
-            options(*WINDOW, "--release-when-ready")
+            options(*WINDOW, "--no-async-fusion", "--release-when-ready")

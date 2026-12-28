@@ -698,6 +698,7 @@ def run(opts):
                 forklift_model=opts.forklift_model_id,
                 cloud_tracker=getattr(opts, "cloud_tracker", False),
                 compact_pose=getattr(opts, "compact_pose", False),
+                high_quality_uplink=high_quality,
                 forecast_hz=getattr(opts, "forecast_hz", 0),
                 connector=sessions in (18, 36)
                 or getattr(opts, "tracker_connector", False),

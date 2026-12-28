@@ -127,7 +127,7 @@ class CompactTrackTests(unittest.TestCase):
             patch.object(sys, "argv", args),
         ):
             self.assertTrue(arguments().compact_pose)
-            self.assertFalse(arguments().high_quality_uplink)
+            self.assertTrue(arguments().high_quality_uplink)
             with patch.object(
                 sys, "argv", args + ["--high-quality-uplink", "--sessions", "8"]
             ):

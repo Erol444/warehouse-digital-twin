@@ -12,6 +12,41 @@ from pathlib import Path
 from prepare import CAMERAS, RUN, blender, build, calibration_current, fetch, solve
 
 
+def _pose_defaults(args):
+    """Select the benchmark profile only for compatible eight-job pose grids."""
+    eight = args.sessions == 8 or (
+        args.sessions is None and not args.site and len(args.cameras) == 36
+    )
+    paired = (
+        args.cloud_pose
+        and eight
+        and not args.pose_diameter
+        and not args.forklift_model_id
+        and not args.cloud_tracker
+        and not args.tracker_connector
+        and args.compact_pose is not False
+        and args.pose_window in (None, 5)
+        and args.pose_grace_ms is None
+    )
+    # An explicit CLI value always wins, including zero and --no-* switches.
+    for name, optimized, standard in (
+        ("compact_pose", True, False),
+        ("high_quality_uplink", True, False),
+        ("pose_window", 5, 10),
+        ("async_fusion", True, False),
+        ("inference_cap", 6, 30),
+        ("forklift_anchor_weight", 0.75, 0.27),
+        ("live_backend", "cpu", "auto"),
+        ("reid_policy", "events", "periodic"),
+        ("reid_batch", 2, 4),
+        ("reid_per_view", 2, 4),
+    ):
+        if getattr(args, name) is None:
+            setattr(args, name, optimized if paired else standard)
+    if paired and args.pose_wait_ms is None:
+        args.pose_wait_ms = 750
+
+
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -66,7 +101,7 @@ def arguments():
     p.add_argument(
         "--cloud-pose",
         action="store_true",
-        help="Use hosted single-stage RF-DETR keypoints or RF-DETR + RF-Pose for floor contacts and overlays. Requires --model-id.",
+        help="Use hosted single-stage RF-DETR keypoints or RF-DETR + RF-Pose for floor contacts and overlays. Provide --model-id or set POSE_MODEL_ID.",
     )
     p.add_argument(
         "--forecast-hz",
@@ -82,13 +117,13 @@ def arguments():
     )
     p.add_argument(
         "--compact-pose",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="Return integer box corners and joint arrays for a single cloud pose model.",
     )
     p.add_argument(
         "--high-quality-uplink",
-        action="store_true",
-        help="Raise the compact eight-job H.264 limit from 850 to 1900 kbps per publisher.",
+        action=argparse.BooleanOptionalAction,
+        help="Use 1900 kbps per publisher (default for the compact eight-job profile). Use --no-high-quality-uplink for 850 kbps.",
     )
     p.add_argument(
         "--cloud-tracker",
@@ -107,7 +142,6 @@ def arguments():
     p.add_argument(
         "--forklift-anchor-weight",
         type=float,
-        default=0.27,
         help="Weight the cloud forklift floor landmark from 0 to 1. The remaining weight uses the height-corrected box center.",
     )
     p.add_argument(
@@ -120,7 +154,7 @@ def arguments():
         "--pose-wait-ms",
         type=int,
         help="Maximum wait after a cloud pose fusion window ends, in milliseconds "
-        "(0-10000, default 3000). Fixed waits of 1500 ms or more outlast the "
+        "(0-10000, default 750 for compact eight-job pose, otherwise 3000). Fixed waits of 1500 ms or more outlast the "
         "present-time forecast.",
     )
     p.add_argument(
@@ -140,7 +174,7 @@ def arguments():
     )
     p.add_argument(
         "--async-fusion",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="Accept recent, unused camera results that missed a 6 Hz pose window.",
     )
     p.add_argument(
@@ -152,7 +186,6 @@ def arguments():
         "--pose-window",
         type=int,
         choices=(0, 2, 5, 10, 15),
-        default=10,
         help="Source frames per cloud pose fusion window at 30 FPS. Two targets 15 updates/s when predictions arrive fast enough. Zero selects the low-delay synchronizer.",
     )
     p.add_argument("--poses", choices=("all", "forklifts", "off"), default="all")
@@ -182,7 +215,6 @@ def arguments():
     p.add_argument(
         "--live-backend",
         choices=("auto", "cpu", "coreml"),
-        default="auto",
         help="Local live contact and OSNet inference. Auto accelerates OSNet on Apple Silicon. Use coreml for both or cpu for neither.",
     )
     p.add_argument("--gpu", choices=("small", "medium", "large"), default="small")
@@ -194,12 +226,9 @@ def arguments():
     p.add_argument(
         "--reid-policy",
         choices=("periodic", "events"),
-        default="periodic",
         help="Rotate through cameras or use OSNet on new, ambiguous and returning people with a 5 s refresh.",
     )
-    p.add_argument(
-        "--reid-batch", type=int, default=4, help="Maximum cameras per OSNet update"
-    )
+    p.add_argument("--reid-batch", type=int, help="Maximum cameras per OSNet update")
     p.add_argument(
         "--sessions",
         type=int,
@@ -210,7 +239,6 @@ def arguments():
         "--inference-cap",
         type=int,
         choices=range(1, 31),
-        default=30,
         metavar="FPS",
         help="Cloud FPS limit per job for bounded runs, cloud tracking or compact pose. Video sources still publish at 30 FPS.",
     )
@@ -228,7 +256,6 @@ def arguments():
     p.add_argument(
         "--reid-per-view",
         type=int,
-        default=4,
         help="Maximum high-confidence person embeddings per selected camera per update",
     )
     args = p.parse_args()
@@ -239,6 +266,29 @@ def arguments():
         or args.local
         or args.detector == "cnn"
     )
+    # A configured hosted pose model is the default for this warehouse.
+    # Explicit box models, deployments, other sites and offline modes keep
+    # their existing model selection.
+    hosted = os.getenv("POSE_MODEL_ID", "").strip()
+    if (
+        hosted
+        and args.live
+        and not args.deploy
+        and not args.model_id
+        and (
+            args.cloud_pose
+            or (
+                not args.site
+                and not args.forklift_model_id
+                and args.detector is None
+                and args.cameras == CAMERAS
+                and args.sessions in (None, 8)
+            )
+        )
+    ):
+        args.model_id = hosted
+        args.cloud_pose = True
+    _pose_defaults(args)
     if args.publisher_check and (
         not args.live or args.site or args.deploy or args.rebuild
     ):

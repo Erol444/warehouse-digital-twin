@@ -4,17 +4,28 @@
 
 ### Early release
 
-The [latest results](../../README.md#live-results) use a 6 Hz CPU tracker, stabilized people tracking, event-based OSNet, a 333 ms source-age limit and a 0.75 forklift anchor weight. All eight Small jobs processed 384 px tiles with RF-DETR Keypoint 768. Each received 30 FPS input in the pre-encoded runs, capped at 6 FPS for inference. The `high` and `linked` runs used a 1.9 Mbps H.264 limit per publisher. Earlier tests used 850 kbps.
+The [latest results](../../README.md#live-results) use a 6 Hz CPU tracker, stabilized people tracking, event-based OSNet, a 333 ms source-age limit and a 0.75 forklift anchor weight. All eight Small jobs processed 384 px tiles with RF-DETR Keypoint 768. Each received 30 FPS input in the pre-encoded runs, capped at 6 FPS for inference. Live CPU encoding and the `high` and `linked` pre-encoded runs used a 1.9 Mbps H.264 limit per publisher. Earlier tests used 850 kbps.
 
 | Run | Maximum wait | Host CPU, mean | Grid frames sent / 14,400 | Views per window | Rerun updates | Median wait after last used reply |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| live | 750 ms | 54.3% | 14,378 | 27.29 | 717 | 132 ms |
+| repeat | 750 ms | 76.3% | 13,752 | 27.25 | 710 | 105 ms |
+| loaded | 750 ms | 81.0% | 9,414 | 24.91 | 495 | 131 ms |
 | linked | 750 ms | 73.4% | 14,400 | 33.29 | 716 | 144 ms |
 | high | 750 ms | 60.5% | 14,400 | 30.19 | 720 | 114 ms |
 | early | 3 s | 71.0% | 14,400 | 35.15 | 712 | 173 ms |
 | fixed | 3 s | 57.1% | 14,400 | 30.39 | 647 | 2,472 ms |
 | stress | 3 s | 99.5% | 3,620 | 18.07 | 350 | 1,211 ms |
 
-All 36 cameras contributed in each run. Rerun logging can skip a render while the tracker continues. The fixed run included short CPU saturation spikes. The live encoder stress test covers the whole shift but missed most source frames. In a separate 10-second local publisher check with `--high-quality-uplink`, the CLI encoded 28.50–28.89 FPS per grid against a 30 FPS target. Check throughput on your own host before relying on a live site.
+All 36 cameras contributed in every run. Rerun logging can skip a render while tracking continues. The `live`, `repeat` and `loaded` rows used the same settings as `linked`, with local CPU decoding, tiling and encoding during playback. The `loaded` run passed preflight before a competing workload started. The earlier `stress` test used a lower bitrate under CPU saturation.
+
+| Live encoding | FPS per grid | Camera images skipped / 129,600 | Reply p95 | CPU tracker work p95 | Source to Rerun log p95 | People IDF1 at wall time | Forklift IDF1 at wall time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| live | 29.95 | 198 | 2,756 ms | 36 ms | 883 ms | 60.18% | 37.42% |
+| repeat | 28.65 | 5,878 | 1,681 ms | 84 ms | 975 ms | 64.11% | 46.31% |
+| loaded | 19.61 | 44,882 | 786 ms | 250 ms | 1,125 ms | 64.53% | 53.17% |
+
+Skipped camera images count the frames lost before publication, weighted by the number of cameras in each grid. The scorer covers the entire shift, holding the latest track state for up to 0.5 seconds before counting a missing tick. Reply latency covers publication through return of a tagged prediction. The wall-clock comparison uses the latest available positions at each evaluation tick, with no forecasting. The Rerun timing ends at logging and excludes screen rendering.
 
 On the `early` trace, checking the same replies against the fixed timer gave identical camera selections for all 720 updates. The other live runs received different replies.
 
@@ -22,6 +33,9 @@ The edge filter requires stronger person evidence far from the sensor axis, wher
 
 | Run | Early windows | Missed windows | Late views | Expired views | Fused FPS per camera | Observation age p50 / p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| live | 51 | 0 | 368 | 2,637 | 4.55 | 869 / 952 ms |
+| repeat | 22 | 1 | 701 | 2,190 | 4.54 | 901 / 999 ms |
+| loaded | 387 | 108 | 88 | 961 | 4.15 | 763 / 1,242 ms |
 | linked | 295 | 0 | 143 | 494 | 5.55 | 865 / 966 ms |
 | high | 81 | 0 | 509 | 1,467 | 5.03 | 889 / 960 ms |
 
@@ -48,7 +62,7 @@ To re-score the [release benchmark](../../assets/shift03-release.zip) locally, u
 mkdir -p run
 curl -fL https://github.com/Erol444/warehouse-digital-twin/releases/download/v3.0.0/labbenchmark.zip -o run/labbenchmark.zip
 unzip -oq assets/shift03-release.zip -d run/release-results
-for profile in high linked early fixed stress; do
+for profile in live repeat loaded high linked early fixed stress; do
   dir="run/release-results/$profile"
   uv run --frozen python -m labbenchmark.score run/labbenchmark.zip --live "$dir"
 done

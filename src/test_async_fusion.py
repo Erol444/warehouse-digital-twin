@@ -41,11 +41,44 @@ WINDOW = ("--cloud-pose", "--pose-window", "5")
 
 
 class AsyncFusionTests(unittest.TestCase):
+    def test_full_warehouse_defaults(self):
+        for options_list in ([], ["--sessions", "8"]):
+            opt = options("--cloud-pose", *options_list)
+            self.assertTrue(opt.high_quality_uplink and opt.compact_pose)
+            self.assertTrue(opt.async_fusion and opt.release_when_ready)
+            self.assertEqual(
+                (opt.pose_window, opt.pose_wait_ms, opt.inference_cap), (5, 750, 6)
+            )
+            self.assertEqual(
+                (opt.live_backend, opt.reid_policy, opt.reid_batch, opt.reid_per_view),
+                ("cpu", "events", 2, 2),
+            )
+            self.assertEqual(opt.forklift_anchor_weight, 0.75)
+        for flags in (
+            ["--sessions", "4"],
+            ["--cameras", "F00"],
+            ["--no-compact-pose"],
+            ["--cloud-tracker"],
+        ):
+            opt = options("--cloud-pose", *flags)
+            self.assertFalse(opt.high_quality_uplink or opt.async_fusion)
+            self.assertEqual((opt.pose_window, opt.pose_wait_ms), (10, 3000))
+        opt = options(
+            "--cloud-pose",
+            "--no-high-quality-uplink",
+            "--pose-wait-ms",
+            "0",
+            "--inference-cap",
+            "9",
+        )
+        self.assertFalse(opt.high_quality_uplink)
+        self.assertEqual((opt.pose_wait_ms, opt.inference_cap), (0, 9))
+
     def test_opt_in_and_limits(self):
-        self.assertFalse(options(*WINDOW).async_fusion)
+        self.assertTrue(options(*WINDOW).async_fusion)
         args = (*WINDOW, "--async-fusion")
         self.assertEqual(options(*args).fusion_max_age_ms, 333)
-        self.assertEqual(options(*args).pose_wait_ms, 3000)
+        self.assertEqual(options(*args).pose_wait_ms, 750)
         self.assertEqual(options("--cloud-pose", "--pose-window", "0").pose_wait_ms, 0)
         for age in (167, 1000):
             opts = options(*args, "--fusion-max-age-ms", str(age))
@@ -54,7 +87,7 @@ class AsyncFusionTests(unittest.TestCase):
             ("--async-fusion", "--pose-window", "5"),
             ("--async-fusion", "--cloud-pose", "--pose-window", "10"),
             (*args, "--pose-grace-ms", "0"),
-            (*WINDOW, "--fusion-max-age-ms", "200"),
+            (*WINDOW, "--no-async-fusion", "--fusion-max-age-ms", "200"),
             (*args, "--fusion-max-age-ms", "166"),
             (*args, "--fusion-max-age-ms", "1001"),
         ):
@@ -164,7 +197,7 @@ class AsyncFusionTests(unittest.TestCase):
         self.assertEqual(worker.async_stats["accepted_views"], 2)
 
     def test_loop_with_nonzero_start_and_one_late_reply(self):
-        for extra, expected in (([], {"F00"}), (["--async-fusion"], {"F00", "F01"})):
+        for extra, expected in ((["--no-async-fusion"], {"F00"}), ([], {"F00", "F01"})):
             opts = options(*WINDOW, "--start", "1", "--seconds", "1", *extra)
             a, b = lane(reply(4, "F00"), reply(9, "F00")), lane()
             emitted = []

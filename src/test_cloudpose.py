@@ -32,7 +32,7 @@ def detection(vehicle, x, y):
 class CloudPoseTests(unittest.TestCase):
     def test_model_is_required_and_local_fallback_disabled(self):
         with (
-            patch.dict("os.environ", ROBOFLOW_API_KEY="test"),
+            patch.dict("os.environ", ROBOFLOW_API_KEY="test", POSE_MODEL_ID=""),
             patch.object(
                 sys, "argv", ["warehouse", "--cloud-pose", "--model-id", "model/1"]
             ),

@@ -20,6 +20,8 @@ class FusionTimingTests(unittest.TestCase):
         opts = options(
             *WINDOW,
             "--async-fusion",
+            "--pose-wait-ms",
+            "3000",
             "--live-backend",
             "cpu",
             "--seconds",

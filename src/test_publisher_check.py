@@ -28,6 +28,30 @@ class PublisherChecks(unittest.TestCase):
                 ):
                     self.assertIs(demo.arguments().stabilize_people, active)
 
+    @patch.dict("os.environ", {"ROBOFLOW_API_KEY": "test", "POSE_MODEL_ID": "pose/1"})
+    def test_configured_default_and_explicit_model_selection(self):
+        with patch.object(sys, "argv", ["warehouse"]):
+            opts = demo.arguments()
+            self.assertEqual(opts.model_id, "pose/1")
+            self.assertTrue(
+                opts.cloud_pose and opts.compact_pose and opts.high_quality_uplink
+            )
+            self.assertEqual((opts.live_backend, opts.pose_wait_ms), ("cpu", 750))
+        for flags in (
+            ["--deploy"],
+            ["--example"],
+            ["--model-id", "boxes/1"],
+            ["--prepare-only"],
+            ["--detector", "hybrid"],
+        ):
+            with (
+                self.subTest(flags=flags),
+                patch.object(sys, "argv", ["warehouse", *flags]),
+            ):
+                opts = demo.arguments()
+                self.assertFalse(opts.cloud_pose)
+                self.assertNotEqual(opts.model_id, "pose/1")
+
     def test_no_credentials_model_or_calibration(self):
         with (
             TemporaryDirectory() as root,
@@ -48,9 +72,10 @@ class PublisherChecks(unittest.TestCase):
             senders, seconds = check.await_args.args
             self.assertEqual(seconds, 10)
             self.assertEqual(len(senders), 4)
-            self.assertEqual([len(s.names) for s in senders], [9] * 4)
+            self.assertEqual([len(s.names) for s in senders], [10, 10, 8, 8])
             self.assertEqual(
-                [len(lane.names) for s in senders for lane in s.lanes], [5, 4] * 4
+                [len(lane.names) for s in senders for lane in s.lanes],
+                [5] * 4 + [4] * 4,
             )
             cloud.assert_not_called()
             provision.assert_not_called()
