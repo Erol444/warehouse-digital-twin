@@ -68,15 +68,15 @@ Each publisher embeds a frame index in its grid. The cloud workflow splits the g
 
 ## Cloud keypoint models
 
-**RF-DETR Small + RF-Pose Small** scored highest on full poses. The detector finds each person or forklift, then RF-Pose estimates landmarks on each crop. **RF-DETR Keypoint 768** detects objects and landmarks in one pass. It was fastest in this test and gave the most accurate floor contacts for tracking.
+**RF-DETR Keypoint 576** was fastest. **Keypoint 768** located floor contacts most accurately, so we use it for tracking. The two-stage pipeline scored highest on full poses. It runs RF-Pose on each detection, so crowded views take longer.
 
-| Pipeline | Person pose F1 | Forklift pose F1 | Person contact F1 | Forklift contact F1 | Cloud workflow latency |
+| Pipeline | Person pose F1 | Forklift pose F1 | Person contact F1 | Forklift contact F1 | L4 inference p50 / p95 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| RF-DETR Small + RF-Pose Small | **48.51%** | **69.92%** | 46.54% | 67.75% | 335 ms |
-| RF-DETR Keypoint 576 | 26.73% | 27.93% | 51.61% | 62.34% | 241 ms |
-| RF-DETR Keypoint 768 | 44.63% | 55.19% | **66.02%** | **72.64%** | **227 ms** |
+| RF-DETR Small + RF-Pose Small | **48.51%** | **69.92%** | 46.54% | 67.75% | 98.0 / 126.0 ms |
+| RF-DETR Keypoint 576 | 26.73% | 27.93% | 51.61% | 62.34% | **38.4 / 39.8 ms** |
+| RF-DETR Keypoint 768 | 44.63% | 55.19% | **66.02%** | **72.64%** | 84.6 / 87.0 ms |
 
-We scored the same 228 labeled frames from 31 cameras for all three models. For latency, we took the median workflow time for each of eight Small jobs over the full 36-camera shift, then the median across jobs. This includes inference and other cloud steps. Local tracking is timed separately.
+Both tests used the same 228 frames from 31 cameras. F1 uses the streamed 384 px tiles. [Inference timing](src/labbenchmark/#nvidia-l4-inference) uses the original frames with the released ONNX models on one NVIDIA L4, FP32, batch size one. It excludes preprocessing, network transit and tracking.
 
 **Weights** · [Two-stage](training/#two-stage-fisheye-keypoints) · [576 ONNX](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-576-onnx.zip) · [576 PyTorch](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-576-torch.zip) · [768 ONNX](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-768-onnx.zip) · [768 PyTorch](https://github.com/Erol444/warehouse-digital-twin/releases/download/v5.0.0/warehouse-fisheye-keypoints-768-torch.zip)
 

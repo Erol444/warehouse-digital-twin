@@ -279,6 +279,33 @@ The archive contains JSON tracks, camera calibration, per-camera counts, video h
 
 The [three-model comparison](../../README.md#cloud-keypoint-models) uses the 228 labeled camera frames from 31 cameras returned by all three pipelines. The two-stage model led on full poses. The 768 model located the ankle midpoint and forklift anchor more accurately. The two-stage detector trained for 19 epochs and its pose head for 30. The single-stage models trained for 18 epochs at 576 px and 40 at 768 px.
 
+#### NVIDIA L4 inference
+
+[Per-frame timings](l4.json) · [Benchmark script](../../training/measure.py)
+
+We timed the released ONNX graphs on one NVIDIA L4 using ONNX Runtime GPU 1.23.2, CUDA 12.8 and FP32 with TF32 disabled. We decoded the original 1024 px frames and resized them to each detector's input resolution before timing. Each detector processed one camera image at a time. The two-stage detector used a 0.25 confidence threshold. RF-Pose processed 256 × 240 crops in batches of up to 16, averaging 13.7 crops per frame.
+
+| Model or stage | Median per frame | p95 per frame |
+| --- | ---: | ---: |
+| RF-DETR Keypoint 576 | 38.4 ms | 39.8 ms |
+| RF-DETR Keypoint 768 | 84.6 ms | 87.0 ms |
+| RF-DETR Small | 72.7 ms | 73.8 ms |
+| RF-Pose Small, all batches | 25.6 ms | 53.2 ms |
+| RF-DETR Small + RF-Pose Small | 98.0 ms | 126.0 ms |
+
+For each frame we added detector time and all pose calls before calculating percentiles. Median two-stage time rose from 85.3 ms for 1–4 crops to 119.3 ms for 17 or more. The single-stage models predict boxes and keypoints in one pass.
+
+The timer wraps synchronized graph execution with device-bound inputs and outputs. It includes runtime dispatch, internal copies and any CPU operations within the graph. A separate profile of one frame showed CUDA execution for the detectors and some CPU operations in the pose head. We excluded decoding, normalization, crop preparation, external transfers, postprocessing, tracking and the network. The first 25 frames were warmups. Each new input shape also had three untimed calls. We rotated model order across frames.
+
+To repeat the test, use a separate Python 3.12 environment on a CUDA host. Run these commands from the repository root. The script verifies the model archives and video checksums and downloads missing inputs. It uses no hosted inference API.
+
+```bash
+uv venv --python 3.12 run/l4-env
+uv pip install --python run/l4-env/bin/python --index-url https://download.pytorch.org/whl/cu128 torch==2.8.0
+uv pip install --python run/l4-env/bin/python onnxruntime-gpu==1.23.2 numpy==2.2.6 scipy==1.15.3 opencv-python-headless==4.12.0.88 requests
+run/l4-env/bin/python training/measure.py --device cuda --root run/l4 --output run/l4/timing.json
+```
+
 #### Full-shift tracking and workflow latency
 
 These archived runs used 384 px camera tiles, eight Small jobs and a 3 Hz CPU tracker. Each produced 360 updates. The [current 6 Hz tracking benchmark](../../README.md#live-results) uses different tracking settings.
