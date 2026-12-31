@@ -2,7 +2,9 @@
 
 ![Warehouse digital twin flanked by six synchronized fisheye views with worker and forklift keypoints](assets/warehouse.gif)
 
-Track people and forklifts across 36 overhead fisheye cameras. [Roboflow Cloud Streaming](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming) runs RF-DETR Keypoint on the camera views. The local CPU maps detections onto the warehouse floor, matches people with [OSNet](assets/README.md) and tracks forklifts by position and motion.
+Track people and forklifts across 36 overhead fisheye cameras. [Roboflow Cloud Streaming](https://docs.roboflow.com/deployment/roboflow-cloud/cloud-streaming) runs [RF-DETR Keypoint](https://github.com/roboflow/rf-detr) on each view. The local CPU maps detections onto the warehouse floor and tracks forklifts by position and motion.
+
+To match people across cameras, we fine-tuned [OSNet](assets/README.md) from [Roboflow Re-ID](https://github.com/roboflow/re-ID). For [optional per-camera tracking](src/labbenchmark/operations.md#optional-per-camera-tracking-and-motion-prediction), the cloud workflow runs ByteTrack from [Roboflow Trackers](https://github.com/roboflow/trackers).
 
 The GIF shows the simulated warehouse in Camera Lab. The demo uses [Rerun](https://rerun.io/) to show the 3D floor and six annotated camera views side by side.
 
